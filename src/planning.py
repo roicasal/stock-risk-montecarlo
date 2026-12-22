@@ -278,21 +278,29 @@ def summary_rows(
     ]
 
 
+def safe_text(text: str) -> str:
+    """A cell starting with = + - @ would run as a formula when opened in Excel."""
+    return "'" + text if text[:1] in "=+-@" and text else text
+
+
+def csv_bytes(df: pd.DataFrame, t: Translator) -> bytes:
+    """CSV with the separators Excel expects in the language of ``t``."""
+    decimal = "." if t.lang == "en" else ","
+    df = df.apply(lambda column: column.map(
+        lambda v: str(v).replace(".", decimal) if isinstance(v, float) else v
+    ))
+    return df.to_csv(index=False, sep="," if t.lang == "en" else ";").encode("utf-8-sig")
+
+
 def to_csv(rec: Recommendation, t: Translator = ENGLISH) -> bytes:
     """CSV that Excel opens directly: semicolons and decimal commas in Galician and Spanish."""
-    # A name starting with = + - @ would run as a formula when opened.
-    name = "'" + rec.product if rec.product[:1] in "=+-@" else rec.product
-    rows = [("product", name, "none"), ("data_until", f"{rec.data_until:%Y-%m-%d}", "none")]
+    rows = [("product", safe_text(rec.product), "none"), ("data_until", f"{rec.data_until:%Y-%m-%d}", "none")]
     rows += summary_rows(rec, t)
-    decimal = "." if t.lang == "en" else ","
-    df = pd.DataFrame({
+    return csv_bytes(pd.DataFrame({
         t("csv_export.item"): [t(f"row.{key}") for key, _, _ in rows],
-        t("csv_export.value"): [
-            str(v).replace(".", decimal) if isinstance(v, float) else v for _, v, _ in rows
-        ],
+        t("csv_export.value"): pd.Series([value for _, value, _ in rows], dtype=object),
         t("csv_export.unit"): [t(f"unit.{unit}") for _, _, unit in rows],
-    })
-    return df.to_csv(index=False, sep="," if t.lang == "en" else ";").encode("utf-8-sig")
+    }), t)
 
 
 def _display(value, unit: str, t: Translator) -> str:

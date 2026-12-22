@@ -23,14 +23,16 @@ from sqlalchemy.orm import Session
 
 from src.censoring import CENSORING_METHODS, detect_censored
 from src.data_validation import (
-    CleaningConfig, CleaningResult, DataQualityReport, DataValidationError, clean_orders,
-    clean_products, clean_sales,
+    CleaningConfig, CleaningResult, DataQualityReport, DataValidationError, OrderSchema,
+    clean_orders, clean_products, clean_sales,
 )
 from src.database import (
     ProductHistory, RecommendationRun, get_engine, list_products, load_history, upsert_orders,
     upsert_products, upsert_sales,
 )
 from src.simulation import N_PATHS, analyze_product, fit_demand, fit_lead_time, order_quantity
+
+DEFAULT_UNIT_COST = 10.0
 
 
 @dataclass
@@ -40,11 +42,13 @@ class CleanData:
     sales: CleaningResult
     products: CleaningResult
     orders: CleaningResult
+    assumed: tuple[str, ...] = ()  # tables filled with defaults because no file was given
 
     @property
     def reports(self) -> list[DataQualityReport]:
-        """Reports of the three files."""
-        return [self.sales.report, self.products.report, self.orders.report]
+        """Reports of the files that were given."""
+        reports = [self.sales.report, self.products.report, self.orders.report]
+        return [report for report in reports if report.dataset not in self.assumed]
 
     @property
     def score(self) -> float:
@@ -80,12 +84,28 @@ def _drop_unknown_products(result: CleaningResult, known: set[str]) -> None:
 
 
 def validate_and_clean(
-    sales, products, orders, config: CleaningConfig | None = None
+    sales, products=None, orders=None, config: CleaningConfig | None = None
 ) -> CleanData:
-    """Clean the three sources (paths, bytes or DataFrames) and match their products."""
-    data = CleanData(
-        clean_sales(sales, config), clean_products(products, config), clean_orders(orders, config)
-    )
+    """Clean the three sources (paths, bytes or DataFrames) and match their products.
+
+    Without ``products``, every product costs ``DEFAULT_UNIT_COST`` and has no stock; without
+    ``orders``, there are no lead times. ``CleanData.assumed`` says which ones are missing.
+    """
+    clean = clean_sales(sales, config)
+    assumed = []
+    if products is None:
+        assumed.append("products")
+        products = pd.DataFrame({"product_id": clean.data["product_id"].unique(),
+                                 "unit_cost": DEFAULT_UNIT_COST})
+    if orders is None:
+        assumed.append("orders")
+        columns = list(OrderSchema.to_schema().columns)
+        supplier = CleaningResult(
+            pd.DataFrame(columns=columns), DataQualityReport(dataset="orders", source="none")
+        )
+    else:
+        supplier = clean_orders(orders, config)
+    data = CleanData(clean, clean_products(products, config), supplier, tuple(assumed))
     master = data.products.data["product_id"]
     by_case = {pid.casefold(): pid for pid in master}
     for result in (data.sales, data.orders):

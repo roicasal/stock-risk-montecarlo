@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import (
     JSON, CheckConstraint, Date, DateTime, Engine, ForeignKey, Index, String, and_, case,
-    create_engine, event, func, or_, select,
+    create_engine, event, func, inspect, or_, select, text,
 )
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import make_url
@@ -51,6 +51,14 @@ class Product(Base):
     order_cost: Mapped[float]
     holding_rate: Mapped[float]
     current_stock: Mapped[int]
+    # Optional: used by the multi-product plan
+    unit_price: Mapped[float | None]
+    unit_volume: Mapped[float | None]  # cubic metres
+    min_order_qty: Mapped[int | None]
+    order_multiple: Mapped[int | None]
+
+
+OPTIONAL_PRODUCT_COLUMNS = ("unit_price", "unit_volume", "min_order_qty", "order_multiple")
 
 
 class DailySale(Base):
@@ -135,6 +143,16 @@ def database_url(url: str | None = None) -> str:
     return url
 
 
+def _add_optional_columns(engine: Engine) -> None:
+    """Upgrade a database created before the optional product columns existed."""
+    present = {column["name"] for column in inspect(engine).get_columns(Product.__tablename__)}
+    with engine.begin() as connection:
+        for name in OPTIONAL_PRODUCT_COLUMNS:
+            if name not in present:
+                kind = Product.__table__.columns[name].type.compile(engine.dialect)
+                connection.execute(text(f"ALTER TABLE products ADD COLUMN {name} {kind}"))
+
+
 def get_engine(url: str | None = None) -> Engine:
     """Engine for the configured database, with its tables created if missing."""
     parsed = make_url(database_url(url))
@@ -147,6 +165,7 @@ def get_engine(url: str | None = None) -> Engine:
         def enable_foreign_keys(connection, _record) -> None:
             connection.execute("PRAGMA foreign_keys=ON")  # off by default in SQLite
     Base.metadata.create_all(engine)
+    _add_optional_columns(engine)
     return engine
 
 
@@ -183,12 +202,19 @@ def _count(session: Session, table: type[Base]) -> int:
 
 
 def upsert_products(session: Session, products: pd.DataFrame) -> int:
-    """Insert or update products; return how many are new."""
+    """Insert or update products; return how many are new.
+
+    A file without the optional columns does not erase the values already known.
+    """
     columns = [c.name for c in Product.__table__.columns]
     statement = _insert(session, Product)
     statement = statement.on_conflict_do_update(
         index_elements=[Product.product_id],
-        set_={c: statement.excluded[c] for c in columns if c != "product_id"},
+        set_={
+            c: func.coalesce(statement.excluded[c], getattr(Product, c))
+            if c in OPTIONAL_PRODUCT_COLUMNS else statement.excluded[c]
+            for c in columns if c != "product_id"
+        },
     )
     before = _count(session, Product)
     if len(products):

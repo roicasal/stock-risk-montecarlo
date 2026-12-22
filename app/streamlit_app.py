@@ -3,6 +3,7 @@
 Usage, from any folder:  streamlit run app/streamlit_app.py
 """
 
+import hashlib
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -14,17 +15,21 @@ if str(ROOT) not in sys.path:
 import pandas as pd
 import streamlit as st
 
+from app import portfolio_view
 from app.charts import lead_time_demand, stock_fan
 from src.i18n import LANGUAGES, Translator
 from src.planning import (
-    UploadError, build_recommendation, file_stem, headline, parse_sales_upload, project_stock,
-    to_csv, to_html,
+    UploadError, build_recommendation, file_stem, headline, project_stock, to_csv, to_html,
 )
-from src.simulation import (
-    GOF_ALPHA, fit_demand, fit_lead_time, lead_time_from_moments, load_sales_csv,
-)
+from src.portfolio import read_upload, store_products
+from src.simulation import GOF_ALPHA, fit_demand, fit_lead_time, lead_time_from_moments
 
 DATA = ROOT / "data"
+SAMPLES = {  # sales, products and orders
+    "example": ("sales_history.csv", "products.csv", "lead_times.csv"),
+    "stockouts": tuple(f"stockouts/{name}.csv" for name in (
+        "sales_messy", "products", "lead_times")),
+}
 
 st.set_page_config(
     page_title="Stock risk simulator", page_icon=":material/inventory_2:", layout="wide"
@@ -33,34 +38,73 @@ st.set_page_config(
 
 # --- cached computation -------------------------------------------------------------
 
-@st.cache_data(show_spinner=False)
-def load_examples():
-    leads = pd.read_csv(DATA / "lead_times.csv", dtype={"product_id": str})
-    products = pd.read_csv(DATA / "products.csv", dtype={"product_id": str})
-    return load_sales_csv(DATA / "sales_history.csv"), leads, products.set_index("product_id")
-
-
 @st.cache_data(max_entries=20, show_spinner=False)
-def read_upload(content: bytes):
-    return parse_sales_upload(content)
+def load_store(sales: bytes, products: bytes | None, orders: bytes | None):
+    """Validate, clean and split by product; also return the quality reports."""
+    data = read_upload(sales, products, orders)
+    discarded = pd.concat(
+        [r.discarded.assign(file=r.report.dataset) for r in (data.sales, data.products, data.orders)
+         if len(r.discarded)] or [pd.DataFrame()], ignore_index=True,
+    )
+    code = hashlib.sha256(b"|".join(part or b"" for part in (sales, products, orders)))
+    return store_products(data), data.reports, data.score, discarded, code.hexdigest()[:12]
 
 
 @st.cache_data(max_entries=50, show_spinner=False)
-def fit(sales: pd.Series):
-    return fit_demand(sales)
+def fit(sales: pd.Series, available: pd.Series):
+    return fit_demand(sales, available=available)
 
 
 @st.cache_data(max_entries=50, show_spinner=False)
-def recommend(sales: pd.Series, lead_params: tuple, **params):
+def recommend(sales: pd.Series, available: pd.Series, lead_params: tuple, **params):
     """``lead_params``: ("history", lead times...) or ("manual", mean, std).
 
     The product name is left out so that switching language does not simulate again.
     """
     kind, *values = lead_params
     lead = fit_lead_time(values) if kind == "history" else lead_time_from_moments(*values)
-    demand = fit(sales)
+    demand = fit(sales, available)
     rec = build_recommendation("", sales.index[-1], demand, lead, **params)
     return rec, project_stock(demand, lead, rec) if rec.has_demand else None
+
+
+def show_quality(reports, score, discarded):
+    """Outcome of the cleaning, open only if something was wrong with the files."""
+    problems = any(i.severity != "info" for report in reports for i in report.issues)
+    grade = "good" if score >= 90 else "usable" if score >= 70 else "poor"
+    label = t("quality.title", score=t.num(score, 1), grade=t(f"quality.{grade}"))
+    with st.expander(label, expanded=problems, icon=":material/fact_check:", key="quality"):
+        with st.container(horizontal=True):
+            for key in ("rows_read", "rows_discarded", "duplicates_removed", "outliers",
+                        "missing_days_unknown"):
+                st.metric(t(f"quality.{key}"), t.num(sum(getattr(r, key) for r in reports)))
+        issues = pd.DataFrame([
+            {"severity": t(f"quality.severity.{i.severity}"), "file": t(f"quality.{r.dataset}"),
+             "issue": t(f"quality.issue.{i.code}"), "count": i.count,
+             "rows": ", ".join(map(str, i.rows))}
+            for level in ("error", "warning", "info")
+            for r in reports for i in r.issues if i.severity == level
+        ])
+        if issues.empty:
+            st.caption(t("quality.none"))
+            return
+        st.dataframe(issues, hide_index=True, alt=t("quality.issues"), column_config={
+            "severity": t("quality.severity"), "file": t("quality.file"),
+            "issue": t("quality.issues"), "count": t("quality.count"), "rows": t("quality.rows"),
+        })
+        with st.container(horizontal=True):
+            st.download_button(
+                t("quality.download"), "\n".join(r.to_markdown() for r in reports),
+                "data_quality.md", "text/markdown", icon=":material/description:",
+                on_click="ignore", key="download-quality",
+            )
+            if len(discarded):
+                st.download_button(
+                    t("quality.download.rows"),
+                    discarded.to_csv(index=False).encode("utf-8-sig"), "discarded_rows.csv",
+                    "text/csv", icon=":material/table_view:", on_click="ignore",
+                    key="download-discarded",
+                )
 
 
 # --- language and input data --------------------------------------------------------
@@ -75,25 +119,25 @@ st.title(t("app.title"))
 st.caption(t("app.tagline"))
 
 source = st.segmented_control(
-    t("app.source"), ["example", "upload"], default="example", required=True, key="source",
-    format_func=lambda option: t(f"app.source.{option}"),
+    t("app.source"), ["example", "stockouts", "upload"], default="example", required=True,
+    key="source", format_func=lambda option: t(f"app.source.{option}"),
 )
-if source == "example":
-    catalog, leads, products = load_examples()
-    pid = st.pills(
-        t("app.product"), list(products.index), default=products.index[0], required=True,
-        format_func=lambda option: t(f"example.{option}"), key="example",
-    )
-    name, sales, defaults = t(f"example.{pid}"), catalog[pid], products.loc[pid]
-    history = leads.loc[leads["product_id"] == pid, "lead_time_days"].tolist()
-    scope = pid
-else:
+if source == "upload":
     left, right = st.columns([3, 2], gap="large")
     with left:
         file = st.file_uploader(
             t("app.upload"), type="csv", max_upload_size=50, key="upload",
             help=t("app.upload.help"),
         )
+        with st.expander(t("app.upload.more"), icon=":material/add:"):
+            products_file = st.file_uploader(
+                t("app.upload.products"), type="csv", max_upload_size=50, key="upload-products",
+                help=t("app.upload.products.help"),
+            )
+            orders_file = st.file_uploader(
+                t("app.upload.orders"), type="csv", max_upload_size=50, key="upload-orders",
+                help=t("app.upload.orders.help"),
+            )
     with right:
         coffee, tea = t("app.guide.coffee"), t("app.guide.tea")
         guide = pd.DataFrame({
@@ -112,67 +156,98 @@ else:
     if file is None:
         st.info(t("app.upload.prompt"), icon=":material/upload_file:")
         st.stop()
-    try:
-        catalog = read_upload(file.getvalue())
-    except UploadError as error:
-        st.error(t.notice(error.notice), icon=":material/error:")
-        st.stop()
-    name = left.selectbox(t("app.product"), list(catalog), key="uploaded_product")
-    sales, history = catalog[name], None
-    defaults = pd.Series({
-        "unit_cost": 10.0, "order_cost": 30.0, "holding_rate": 0.25, "current_stock": 0,
-    })
-    scope = f"csv-{name}"
+    files = [f.getvalue() if f else None for f in (file, products_file, orders_file)]
+else:
+    files = [(DATA / name).read_bytes() for name in SAMPLES[source]]
+try:
+    with st.spinner(t("app.reading")):
+        store, reports, score, discarded, data_code = load_store(*files)
+except UploadError as error:
+    st.error(t.notice(error.notice), icon=":material/error:")
+    st.stop()
+if source != "example":
+    show_quality(reports, score, discarded)
+names = {
+    pid: p.product["name"] if source == "upload" else t(f"example.{pid}")
+    for pid, p in store.items()
+}
+
+view = st.segmented_control(
+    t("app.view"), ["product", "portfolio"], default="product", required=True, key="view",
+    format_func=lambda option: t(f"app.view.{option}"),
+)
+if view == "portfolio":
+    portfolio_view.render(store, names, data_code, t)
+    st.stop()
+
+if source == "upload":
+    pid = st.selectbox(t("app.product"), list(store), format_func=names.get,
+                       key="uploaded_product", persist_state="session")
+else:
+    pid = st.pills(t("app.product"), list(store), default=next(iter(store)), required=True,
+                   format_func=names.get, key="example", persist_state="session")
+name, selected = names[pid], store[pid]
+sales, available, history = selected.sales, selected.available, list(selected.lead_times)
+defaults = selected.product
+scope = {"example": pid, "stockouts": f"stockouts-{pid}", "upload": f"csv-{pid}"}[source]
+price = defaults["unit_price"]
+has_price = pd.notna(price) and price >= defaults["unit_cost"]
 
 # --- controls -----------------------------------------------------------------------
 # Keys include the product, so each one starts from its own values.
 
+observed = pd.Series(history or [7, 7])
+margin = round(100 * (price / defaults["unit_cost"] - 1)) if has_price else 50
+kept = {"persist_state": "session"}  # not lost when switching products or views
+
 with st.sidebar:
     st.header(t("app.parameters"))
     service = st.slider(
-        t("row.target"), 80.0, 99.5, 95.0, 0.5, format="%.1f%%", key="service",
+        t("row.target"), 80.0, 99.5, 95.0, 0.5, format="%.1f%%", key="service", **kept,
         help=t("app.service.help"),
     )
     stock = st.number_input(
-        t("app.stock"), 0, 10_000_000, int(defaults["current_stock"]), key=f"stock-{scope}",
+        t("app.stock"), 0, 10_000_000, int(defaults["current_stock"]), key=f"stock-{scope}", **kept,
         help=t("app.stock.help"),
     )
 
     st.subheader(t("app.lead"))
-    use_history = history is not None and st.toggle(
+    use_history = bool(history) and st.toggle(
         t("app.lead.history"), True, key=f"history-{scope}", help=t("app.lead.history.help"),
+        **kept,
     )
-    observed = pd.Series(history or [7, 7])
     lead_mean = st.number_input(
         t("app.lead.mean"), 1.0, 120.0, float(round(observed.mean(), 1)), 0.5, format="%.1f",
-        disabled=use_history, key=f"lead-mean-{scope}",
+        disabled=use_history, key=f"lead-mean-{scope}", **kept,
     )
     lead_std = st.number_input(
         t("app.lead.std"), 0.0, 60.0,
         float(round(observed.std(ddof=0), 1)) if history else 2.0, 0.5, format="%.1f",
-        disabled=use_history, key=f"lead-std-{scope}", help=t("app.lead.std.help"),
+        disabled=use_history, key=f"lead-std-{scope}", help=t("app.lead.std.help"), **kept,
     )
 
     st.subheader(t("app.economics"))
     unit_cost = st.number_input(
         t("app.cost"), 0.01, 1_000_000.0, float(defaults["unit_cost"]), format="%.2f",
-        key=f"cost-{scope}",
+        key=f"cost-{scope}", **kept,
     )
     markup = st.number_input(
-        t("app.markup"), 0, 1000, 50, 5, key=f"markup-{scope}", help=t("app.markup.help"),
+        t("app.markup"), 0, 1000, min(margin, 1000), 5, key=f"markup-{scope}",
+        help=t("app.markup.help"), **kept,
     )
     max_cover = st.number_input(
-        t("app.cover"), 1, 3650, None, key=f"cover-{scope}",
+        t("app.cover"), 1, 3650, None, key=f"cover-{scope}", **kept,
         placeholder=t("app.cover.none"), help=t("app.cover.help"),
     )
     with st.expander(t("app.costs")):
         order_cost = st.number_input(
             t("app.order_cost"), 0.0, 100_000.0, float(defaults["order_cost"]), format="%.2f",
-            key=f"order-{scope}",
+            key=f"order-{scope}", **kept,
         )
         holding = st.number_input(
-            t("app.holding"), 1.0, 200.0, float(100 * defaults["holding_rate"]), format="%.1f",
-            key=f"holding-{scope}",
+            t("app.holding"), 1.0, 200.0,
+            min(max(float(100 * defaults["holding_rate"]), 1.0), 200.0),
+            format="%.1f", key=f"holding-{scope}", **kept,
         )
 
 # --- results ------------------------------------------------------------------------
@@ -180,7 +255,8 @@ with st.sidebar:
 lead_params = ("history", *history) if use_history else ("manual", lead_mean, lead_std)
 with st.spinner(t("app.spinner")):
     rec, projection = recommend(
-        sales, lead_params, unit_cost=unit_cost, markup=markup / 100, current_stock=stock,
+        sales, available, lead_params, unit_cost=unit_cost, markup=markup / 100,
+        current_stock=stock,
         service_level=service / 100, order_cost=order_cost, holding_rate=holding / 100,
         max_cover_days=max_cover,
     )
@@ -216,7 +292,19 @@ with st.container(border=True):
             icon=":material/print:", on_click="ignore", key="download-html",
         )
 
+diagnostics = fit(sales, available).diagnostics
+if selected.n_censored:
+    corrected, plain = m.mean_daily_demand, float(sales.mean())
+    st.info(t(
+        "app.censored", n=selected.n_censored, days=len(sales), observed=t.num(plain, 2),
+        corrected=t.num(corrected, 2), change=t.pct(corrected / max(plain, 1e-9) - 1),
+    ), icon=":material/visibility_off:")
+if selected.pending:
+    st.info(t("app.transit", n=sum(units for _, units in selected.pending)),
+            icon=":material/local_shipping:")
 for warning in rec.warnings:
+    if getattr(warning, "key", "") == "censored_days":
+        continue  # already explained above
     st.warning(f"{t.notice(warning)}.", icon=":material/warning:")
 
 if not rec.has_demand:
@@ -245,7 +333,6 @@ with st.container(border=True):
         st.caption(t("app.ltd.caption", risk=t.pct(m.stockout_prob_cycle)))
 
 with st.expander(t("app.details"), icon=":material/query_stats:"):
-    diagnostics = fit(sales).diagnostics
     with st.container(horizontal=True):
         st.metric(t("row.model"), model)
         st.metric(t("row.demand"), f"{t.num(m.mean_daily_demand, 2)} {t('unit.units')}")

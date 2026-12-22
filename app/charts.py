@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 from src.i18n import Translator
+from src.optimizer import PurchasePlan
 from src.planning import ENGLISH, Recommendation, StockProjection
 
 # Colors that read well on light and dark backgrounds: the theme reported by Streamlit may
@@ -98,3 +101,62 @@ def lead_time_demand(
     fig.update_xaxes(title=t("chart.demand_axis", model=model), showgrid=False)
     fig.update_yaxes(title=t("chart.share_axis"), rangemode="tozero")
     return _layout(fig, 380, t, barmode="overlay", bargap=0)
+
+
+def resource_usage(
+    plan: PurchasePlan, policies: pd.DataFrame, t: Translator = ENGLISH
+) -> go.Figure:
+    """Money and space used by each policy, against their limits."""
+    names = ["independent", "trimmed", "optimized"]  # bottom to top
+    panels = [(t("plan.chart.budget"), policies.loc[names, "spend"], 0.0, plan.max_budget,
+               lambda v: t.money(v))]
+    volume = policies.loc[names, "volume_used"]
+    if volume.max() > 0:
+        panels.append((t("plan.chart.space"), volume - plan.volume_before, plan.volume_before,
+                       plan.max_volume, lambda v: f"{t.num(v, 2)} m³"))
+    fig = make_subplots(
+        rows=len(panels), cols=1, subplot_titles=[p[0] for p in panels], vertical_spacing=0.24,
+    )
+    over_shown = False
+    for row, (_, order, base, limit, show) in enumerate(panels, start=1):
+        total = order + base
+        # The figure goes with the name: next to the bar it would collide with the limit.
+        labels = [f"{t(f'plan.policy.{n}')}: <b>{show(v)}</b>" for n, v in total.items()]
+        over = total > (np.inf if limit is None else limit) + 1e-9
+        if base:
+            fig.add_bar(
+                y=labels, x=[base] * len(names), orientation="h", row=row, col=1,
+                marker_color="rgba(122,122,122,0.45)", name=t("plan.chart.stored"),
+                hovertemplate=f"{t('plan.chart.stored')}: {show(base)}<extra></extra>",
+            )
+        for mask, color, name, legend in (
+            (~over, SERIES, t("plan.chart.order"), row == 1),
+            (over, RISK, t("plan.chart.over"), bool(over.any()) and not over_shown),
+        ):
+            mask = mask.to_numpy()
+            if not mask.any() and not legend:
+                continue
+            fig.add_bar(
+                y=np.array(labels)[mask], x=order[mask], orientation="h", row=row, col=1,
+                marker_color=color, name=name, legendgroup=name, showlegend=legend,
+                text=[show(v) for v in order[mask]], textposition="none",
+                hovertemplate=t("plan.chart.order") + ": %{text}<extra></extra>",
+            )
+        over_shown |= bool(over.any())
+        reach = max(total.max(), limit or 0, 1e-9)
+        fig.update_xaxes(range=[0, 1.12 * reach], showgrid=False, tickformat=",", row=row, col=1)
+        fig.update_yaxes(categoryorder="array", categoryarray=labels, row=row, col=1)
+        if limit is not None:
+            fig.add_vline(
+                x=limit, line=REFERENCE_LINE, row=row, col=1, annotation_position="top",
+                annotation=dict(text=f"{t('plan.chart.limit')}: {show(limit)}",
+                                font=dict(color=MUTED)),
+            )
+    fig.update_annotations(selector=dict(xanchor="center", showarrow=False, yanchor="bottom"),
+                           font_size=13)
+    fig = _layout(fig, 90 + 200 * len(panels), t, barmode="stack", bargap=0.35)
+    fig.update_layout(legend=dict(y=-0.12, yanchor="top"), margin=dict(t=48))
+    # Panel titles at the left, away from the label of the limit.
+    for annotation, _ in zip(fig.layout.annotations, panels):
+        annotation.update(x=0, xanchor="left")
+    return fig

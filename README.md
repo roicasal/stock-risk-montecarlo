@@ -71,6 +71,32 @@ data. On 30 synthetic histories of a store that reorders too late, where true de
 Dropping the censored days is not enough: they are the days with the highest demand. Details and
 confidence intervals: [results/censoring_report.md](results/censoring_report.md).
 
+## Buying for the whole store
+
+Budgets and shelves are shared, so products compete. `src/optimizer.py` decides today's order for
+all of them at once, within a maximum budget and warehouse space, in whole boxes and respecting
+minimum orders. On the sample products:
+
+| Policy | Spend today | Weighted fill rate | Margin loss avoided | Products below 95% |
+| --- | ---: | ---: | ---: | ---: |
+| Each product separately (reorder point and EOQ), no limit | €7,570 | 94.0% | €408 | 0 |
+| Same, cut evenly to €1,500 | €1,477 | 85.9% | €299 | 3 |
+| **Optimized plan, €1,500** | €1,500 | 90.8% | €313 | 4 |
+| Same, cut evenly to €3,500 | €3,409 | 93.4% | €391 | 1 |
+| **Optimized plan, €3,500** | €3,495 | 93.4% | €398 | 0 |
+
+- **If the limits allow 95% for every product,** all of them reach it, and what is left goes to
+  the lots that save the most.
+- **If they do not,** money goes where it avoids the largest expected loss of margin. The plan
+  lists which products were cut and how much more budget or space would be needed.
+- **Idle capital:** stock above a chosen number of days of demand is flagged, with the capital
+  that could be released without going below the reorder point.
+
+Units added when an order arrives are only used once the shelf would be empty, so ordering *q*
+units avoids exactly the first *q* lost ones. One simulation per product prices every quantity,
+and choosing one per product is a knapsack that a mixed-integer solver (`scipy.optimize.milp`)
+solves to optimality.
+
 ## Method
 
 1. **Fit demand.** A Kruskal-Wallis test detects a weekly profile. Poisson and Negative Binomial
@@ -109,8 +135,12 @@ docker build -t stock-risk .
 docker run --rm -p 8501:8501 stock-risk
 ```
 
-In the app, pick a sample product or upload a CSV with `date`, `product` and `sales` columns.
-"Today" is the last day with data, and no other orders are assumed to be in transit.
+In the app, pick a sample store or upload a CSV with `date`, `product` and `sales` columns, and
+optionally `stock`, a product file and a file of supplier orders. Dirty files are cleaned and the
+data quality report is shown. "Today" is the last day with data.
+
+- **Single product:** risk, reorder point and projected stock. Orders in transit are not counted.
+- **Portfolio plan:** set the limits and press *Run batch optimization*. Orders in transit count.
 
 ### Data pipeline
 
@@ -128,10 +158,19 @@ report and the discarded rows go to `results/pipeline/`.
 - **Stock:** add a `closing_stock` column (units left at closing time, before any evening
   delivery) or a `stockout_flag` to correct for stockouts.
 - **Orders in transit:** leave the receipt date empty and give the quantity.
+- **Optional product columns:** `unit_price`, `unit_volume` (m³), `min_order_qty` and
+  `order_multiple` (units per box). Older files without them still work.
 - **Database:** SQLite in `data/stock_risk.db`. For PostgreSQL, install `psycopg[binary]` and set
   `DATABASE_URL=postgresql://user:password@host/database`.
 
-The web app does not read the database yet.
+The web app uses the same validation and cleaning, but does not read or write the database.
+
+### Purchase plan from the terminal
+
+```bash
+python -m src.portfolio --budget 1500
+python -m src.portfolio --data data/stockouts --budget 1000 --space 2.8
+```
 
 ### Reproduce the analysis
 
@@ -148,6 +187,7 @@ python -m pytest
 
 ```
 app/streamlit_app.py     web interface
+app/portfolio_view.py    multi-product plan
 app/charts.py            Plotly charts
 src/simulation.py        demand fitting, Monte Carlo and metrics
 src/planning.py          CSV uploads, recommendation and exports
@@ -156,6 +196,8 @@ src/censoring.py         demand hidden by stockouts
 src/distributions.py     Poisson and Negative Binomial formulas
 src/database.py          SQLAlchemy tables, upserts and queries
 src/pipeline.py          command line pipeline
+src/optimizer.py         purchase plan under budget and space, idle capital
+src/portfolio.py         from clean files to a purchase plan
 src/backtest.py          rolling backtest
 src/censoring_experiment.py   bias caused by stockouts
 src/reporting.py         backtest report and charts
@@ -171,10 +213,14 @@ results/                 backtest report, charts and CSV files
 
 - **The data is synthetic** and stable: no trend, promotions or yearly seasonality. Results on
   real data may be worse for both methods.
-- **Sales are not demand.** Stockouts are corrected only if the history includes stock. The web
-  app does not use that column yet, and substitution between products is not modelled.
+- **Sales are not demand.** Stockouts are corrected only if the history includes stock.
+  Substitution between products is not modelled.
 - **Unseen delays:** resampling lead times cannot produce a delay longer than the worst observed.
-- **Lot size:** the economic order quantity ignores warehouse capacity and minimum orders.
+- **Lot size:** the single-product view and `src.pipeline` ignore warehouse capacity, boxes and
+  minimum orders. The purchase plan includes them.
+- **The purchase plan looks one order ahead.** It assumes the next chance to order comes in a
+  fixed number of days (7 by default) and does not plan later budgets or shelf life.
+- **Space is counted conservatively,** as if nothing were sold before the orders arrive.
 - **Part of the advantage is not about distributions:** it comes from accounting for the gap
   between the reorder point and the stock actually left when ordering.
 

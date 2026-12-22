@@ -4,7 +4,7 @@ Writes three CSV files to ``data/``:
 
 * ``sales_history.csv``  -> date, product_id, units_sold (one row per day and product)
 * ``lead_times.csv``     -> product_id, order_date, receipt_date, lead_time_days
-* ``products.csv``       -> costs and current stock of each product
+* ``products.csv``       -> costs, current stock, price, volume and lot sizes of each product
 
 With ``--stockouts`` the sales come from a store that runs out of stock: they are cut when
 the shelf is empty and a ``closing_stock`` column is added. The order file then holds the
@@ -53,6 +53,10 @@ class ProductSpec:
     p_active: float = 1.0
     lot_sizes: tuple[int, ...] = ()
     lot_probs: tuple[float, ...] = ()
+    unit_price: float | None = None  # sale price
+    unit_volume: float | None = None  # cubic metres
+    min_order_qty: int = 1
+    order_multiple: int = 1  # units per box
 
 
 FLAT = (1.0,) * 7
@@ -64,6 +68,7 @@ PRODUCTS: tuple[ProductSpec, ...] = (
         unit_cost=0.75, order_cost=3, holding_rate=0.30, current_stock=150,
         lt_min=2, lt_extra_mean=0.8, lt_delay_prob=0.03, lt_delay_days=3,
         n_orders=90, mean=42,
+        unit_price=1.05, unit_volume=0.0012, order_multiple=12,
     ),
     ProductSpec(
         "P002", "Craft beer", "negbin",
@@ -71,6 +76,7 @@ PRODUCTS: tuple[ProductSpec, ...] = (
         unit_cost=1.60, order_cost=35, holding_rate=0.25, current_stock=190,
         lt_min=4, lt_extra_mean=2.0, lt_delay_prob=0.08, lt_delay_days=7,
         n_orders=60, mean=18, dispersion=4.0,
+        unit_price=2.72, unit_volume=0.0008, min_order_qty=48, order_multiple=24,
     ),
     ProductSpec(  # B2B: closed on Sundays (structurally zero demand)
         "P003", "Printer toner", "negbin",
@@ -78,6 +84,7 @@ PRODUCTS: tuple[ProductSpec, ...] = (
         unit_cost=38.0, order_cost=40, holding_rate=0.25, current_stock=30,
         lt_min=5, lt_extra_mean=3.0, lt_delay_prob=0.10, lt_delay_days=10,
         n_orders=45, mean=3.2, dispersion=1.5,
+        unit_price=53.20, unit_volume=0.006,
     ),
     ProductSpec(  # intermittent and lumpy: bought in boxes
         "P004", "Industrial filter", "intermittent",
@@ -85,6 +92,7 @@ PRODUCTS: tuple[ProductSpec, ...] = (
         unit_cost=22.0, order_cost=50, holding_rate=0.25, current_stock=40,
         lt_min=7, lt_extra_mean=5.0, lt_delay_prob=0.12, lt_delay_days=14,
         n_orders=35, p_active=0.18, lot_sizes=(1, 2, 6, 12), lot_probs=(0.25, 0.15, 0.35, 0.25),
+        unit_price=33.0, unit_volume=0.015, min_order_qty=12, order_multiple=6,
     ),
     ProductSpec(  # critical spare part with very low turnover
         "P005", "Spare valve", "poisson",
@@ -92,6 +100,7 @@ PRODUCTS: tuple[ProductSpec, ...] = (
         unit_cost=310.0, order_cost=60, holding_rate=0.20, current_stock=2,
         lt_min=20, lt_extra_mean=10.0, lt_delay_prob=0.15, lt_delay_days=30,
         n_orders=14, mean=0.05,
+        unit_price=496.0, unit_volume=0.02,
     ),
 )
 
@@ -155,6 +164,10 @@ def generate_dataset(
             "order_cost": spec.order_cost,
             "holding_rate": spec.holding_rate,
             "current_stock": spec.current_stock,
+            "unit_price": spec.unit_price,
+            "unit_volume": spec.unit_volume,
+            "min_order_qty": spec.min_order_qty,
+            "order_multiple": spec.order_multiple,
         })
 
     return (

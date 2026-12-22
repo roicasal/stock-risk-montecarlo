@@ -1,6 +1,6 @@
-product_id,name,unit_cost,order_cost,holding_rate,current_stock
-P001,Whole milk 1L,0.75,3,0.3,150
-P002,Craft beer,1.6,35,0.25,190
-P003,Printer toner,38.0,40,0.25,30
-P004,Industrial filter,22.0,50,0.25,40
-P005,Spare valve,310.0,60,0.2,2
+product_id,name,unit_cost,order_cost,holding_rate,current_stock,unit_price,unit_volume,min_order_qty,order_multiple
+P001,Whole milk 1L,0.75,3,0.3,150,1.05,0.0012,1,12
+P002,Craft beer,1.6,35,0.25,190,2.72,0.0008,48,24
+P003,Printer toner,38.0,40,0.25,30,53.2,0.006,1,1
+P004,Industrial filter,22.0,50,0.25,40,33.0,0.015,12,6
+P005,Spare valve,310.0,60,0.2,2,496.0,0.02,1,1

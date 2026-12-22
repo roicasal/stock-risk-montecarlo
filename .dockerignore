@@ -2,5 +2,6 @@
 !requirements.txt
 !.streamlit/config.toml
 !data/*.csv
+!data/stockouts/*.csv
 !src/*.py
 !app/*.py

@@ -73,6 +73,11 @@ class ProductSchema(_Contract):
     order_cost: Series[float] = pa.Field(ge=0)
     holding_rate: Series[float] = pa.Field(gt=0, le=5)
     current_stock: Series[np.int64] = pa.Field(ge=0)
+    # Optional attributes for the multi-product plan; empty if the file does not give them.
+    unit_price: Series[float] = pa.Field(gt=0, nullable=True)
+    unit_volume: Series[float] = pa.Field(ge=0, nullable=True)  # cubic metres
+    min_order_qty: Series[pd.Int64Dtype] = pa.Field(ge=1, nullable=True)
+    order_multiple: Series[pd.Int64Dtype] = pa.Field(ge=1, nullable=True)  # units per box
 
 
 class OrderSchema(_Contract):
@@ -279,6 +284,22 @@ PRODUCT_ALIASES = {
     ),
     "current_stock": (
         "current_stock", "stock", "stock_on_hand", "on_hand", "stock_actual", "existencias",
+    ),
+    "unit_price": (
+        "unit_price", "price", "sale_price", "selling_price", "precio", "precio_venta", "pvp",
+        "prezo", "prezo_venda",
+    ),
+    "unit_volume": (
+        "unit_volume", "unit_volume_m3", "volume_m3", "volume", "volumen", "volumen_m3",
+        "volumen_unitario", "volume_unitario",
+    ),
+    "min_order_qty": (
+        "min_order_qty", "moq", "minimum_order", "min_order", "pedido_minimo",
+        "cantidad_minima", "cantidade_minima",
+    ),
+    "order_multiple": (
+        "order_multiple", "pack_size", "case_size", "units_per_box", "box_size",
+        "unidades_caja", "unidades_por_caja", "unidades_caixa", "unidades_por_caixa", "multiplo",
     ),
 }
 ORDER_ALIASES = {
@@ -792,6 +813,17 @@ def clean_products(
                    f"Missing or invalid {column}: {default} assumed", clean.index[missing])
         clean[column] = values.mask(missing, default).astype(float)
     clean["current_stock"] = np.floor(clean["current_stock"]).astype(np.int64)
+    for column in ("unit_price", "unit_volume", "min_order_qty", "order_multiple"):
+        whole = column in ("min_order_qty", "order_multiple")
+        text = clean[column] if column in clean else pd.Series(pd.NA, index=clean.index)
+        values = _numbers(text, thousands=whole)
+        valid = values >= 0 if column == "unit_volume" else values > 0
+        if whole:
+            valid &= values % 1 == 0
+        wrong = text.notna() & ~valid
+        report.add(f"invalid_{column}", "warning", wrong.sum(),
+                   f"Invalid {column}, ignored", clean.index[wrong])
+        clean[column] = values.where(valid).astype("Int64" if whole else float)
     names = clean["name"] if "name" in clean else pd.Series(pd.NA, index=clean.index)
     clean["name"] = names.astype(object).where(names.notna(), clean["product_id"]).astype(str)
 

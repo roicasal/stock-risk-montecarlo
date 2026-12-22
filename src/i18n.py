@@ -68,6 +68,17 @@ TEXTS: dict[str, tuple[str, str, str]] = {
         "límite se aplica al lote, no al stock de seguridad. Si el producto caduca, baja el "
         "límite o el nivel de servicio",
     ),
+    "plan.overfull": (
+        "The warehouse is already over its limit: {used} m³ in stock and in transit, against "
+        "{limit} m³",
+        "O almacén xa supera o límite: {used} m³ en stock e en camiño, fronte a {limit} m³",
+        "El almacén ya supera el límite: {used} m³ en stock y en camino, frente a {limit} m³",
+    ),
+    "plan.no_volume": (
+        "Products without a volume, not counted in the space used: {n}",
+        "Produtos sen volume, que non contan no espazo ocupado: {n}",
+        "Productos sin volumen, que no cuentan en el espacio ocupado: {n}",
+    ),
     # --- CSV upload errors ---
     "csv.empty": ("The file is empty.", "O ficheiro está baleiro.", "El archivo está vacío."),
     "csv.unreadable": (
@@ -119,6 +130,11 @@ TEXTS: dict[str, tuple[str, str, str]] = {
         "At least {days} days of history are needed.",
         "Precísanse polo menos {days} días de histórico.",
         "Se necesitan al menos {days} días de histórico.",
+    ),
+    "csv.unusable": (
+        "The files could not be used: {detail}.",
+        "Non se puideron usar os ficheiros: {detail}.",
+        "No se pudieron usar los archivos: {detail}.",
     ),
     "column.date": ("date", "data", "fecha"),
     "column.product_id": ("product", "produto", "producto"),
@@ -256,11 +272,17 @@ TEXTS: dict[str, tuple[str, str, str]] = {
     ),
     "app.format.help": (
         "One row per day and product, in whole units. Commas or semicolons both work, and dates "
-        "can be 2025-03-01 or 01/03/2025 (day first). Days without a row count as 0 sales.",
+        "can be 2025-03-01 or 01/03/2025. Days without a row count as 0 sales, unless the file "
+        "writes zeros. Optional: a “stock” column with the units left at closing time, to "
+        "correct for stockouts.",
         "Unha fila por día e produto, en unidades enteiras. Vale coma ou punto e coma, e datas "
-        "2025-03-01 ou 01/03/2025. Os días sen fila cóntanse como 0 vendas.",
+        "2025-03-01 ou 01/03/2025. Os días sen fila cóntanse como 0 vendas, salvo que o ficheiro "
+        "xa escriba ceros. Opcional: unha columna «stock» coas unidades que quedan ao pechar, "
+        "para corrixir as roturas.",
         "Una fila por día y producto, en unidades enteras. Vale coma o punto y coma, y fechas "
-        "2025-03-01 o 01/03/2025. Los días sin fila cuentan como 0 ventas.",
+        "2025-03-01 o 01/03/2025. Los días sin fila cuentan como 0 ventas, salvo que el archivo "
+        "ya escriba ceros. Opcional: una columna «stock» con las unidades que quedan al cerrar, "
+        "para corregir las roturas.",
     ),
     "app.guide.coffee": ("Coffee 250g", "Café 250g", "Café 250g"),
     "app.guide.tea": ("Green tea", "Té verde", "Té verde"),
@@ -453,6 +475,558 @@ TEXTS: dict[str, tuple[str, str, str]] = {
         "Ningún modelo se ajusta bien y hay pocas ventas para remuestrear: toma el resultado con "
         "cautela.",
     ),
+    # --- app: data quality and portfolio ---
+    "app.source.stockouts": ("Store with stockouts", "Tenda con roturas", "Tienda con roturas"),
+    "app.view": ("View", "Vista", "Vista"),
+    "app.view.product": ("Single product", "Un produto", "Un producto"),
+    "app.view.portfolio": ("Portfolio plan", "Plan de compras", "Plan de compras"),
+    "app.reading": ("Checking the files…", "Revisando os ficheiros…", "Revisando los archivos…"),
+    "app.upload.more": (
+        "Costs, stock and orders (optional)",
+        "Custos, stock e pedidos (opcional)",
+        "Costes, stock y pedidos (opcional)",
+    ),
+    "app.upload.products": ("Products", "Produtos", "Productos"),
+    "app.upload.products.help": (
+        "Columns: product, cost and, if known, stock, price, volume (m³), moq and pack_size.",
+        "Columnas: produto, custo e, se se coñecen, stock, prezo, volume (m³), pedido_minimo e "
+        "unidades_caixa.",
+        "Columnas: producto, coste y, si se conocen, stock, precio, volumen (m³), pedido_minimo "
+        "y unidades_caja.",
+    ),
+    "app.upload.orders": ("Supplier orders", "Pedidos a provedores", "Pedidos a proveedores"),
+    "app.upload.orders.help": (
+        "Columns: product, order_date, receipt_date (empty if in transit) and quantity.",
+        "Columnas: produto, data_pedido, data_entrega (baleira se está en camiño) e cantidade.",
+        "Columnas: producto, fecha_pedido, fecha_entrega (vacía si está en camino) y cantidad.",
+    ),
+    "app.censored": (
+        "Stockouts hid demand on {n} of {days} days. The store sold {observed} units a day; "
+        "estimated demand is {corrected} ({change} more).",
+        "As roturas ocultaron demanda en {n} de {days} días. A tenda vendeu {observed} unidades "
+        "ao día; a demanda estimada é de {corrected} (un {change} máis).",
+        "Las roturas ocultaron demanda en {n} de {days} días. La tienda vendió {observed} "
+        "unidades al día; la demanda estimada es de {corrected} (un {change} más).",
+    ),
+    "app.transit": (
+        "There are {n} units in transit that this view does not count. The portfolio plan does.",
+        "Hai {n} unidades en camiño que esta vista non conta. O plan de compras si.",
+        "Hay {n} unidades en camino que esta vista no cuenta. El plan de compras sí.",
+    ),
+    "quality.title": (
+        "Data quality: {score} / 100 ({grade})",
+        "Calidade dos datos: {score} / 100 ({grade})",
+        "Calidad de los datos: {score} / 100 ({grade})",
+    ),
+    "quality.good": ("good", "boa", "buena"),
+    "quality.usable": ("usable", "aceptable", "aceptable"),
+    "quality.poor": ("poor", "mala", "mala"),
+    "quality.rows_read": ("Rows read", "Filas lidas", "Filas leídas"),
+    "quality.rows_discarded": ("Discarded", "Descartadas", "Descartadas"),
+    "quality.duplicates_removed": (
+        "Duplicates removed",
+        "Duplicados eliminados",
+        "Duplicados eliminados",
+    ),
+    "quality.outliers": ("Extreme sales", "Vendas extremas", "Ventas extremas"),
+    "quality.missing_days_unknown": ("Unknown days", "Días descoñecidos", "Días desconocidos"),
+    "quality.severity": ("Severity", "Gravidade", "Gravedad"),
+    "quality.severity.error": ("Error", "Erro", "Error"),
+    "quality.severity.warning": ("Warning", "Aviso", "Aviso"),
+    "quality.severity.info": ("Note", "Nota", "Nota"),
+    "quality.file": ("File", "Ficheiro", "Archivo"),
+    "quality.sales": ("Sales", "Vendas", "Ventas"),
+    "quality.products": ("Products", "Produtos", "Productos"),
+    "quality.orders": ("Orders", "Pedidos", "Pedidos"),
+    "quality.issues": ("Issue", "Incidencia", "Incidencia"),
+    "quality.count": ("Count", "Cantidade", "Cantidad"),
+    "quality.rows": ("First rows", "Primeiras filas", "Primeras filas"),
+    "quality.none": (
+        "No issues found.",
+        "Non se atoparon incidencias.",
+        "No se encontraron incidencias.",
+    ),
+    "quality.download": ("Download report", "Descargar informe", "Descargar informe"),
+    "quality.download.rows": (
+        "Download discarded rows",
+        "Descargar filas descartadas",
+        "Descargar filas descartadas",
+    ),
+    "quality.issue.unused_columns": ("Columns not used", "Columnas sen usar", "Columnas sin usar"),
+    "quality.issue.month_first": (
+        "Dates read as month/day/year",
+        "Datas lidas como mes/día/ano",
+        "Fechas leídas como mes/día/año",
+    ),
+    "quality.issue.missing_product": (
+        "Rows without a product",
+        "Filas sen produto",
+        "Filas sin producto",
+    ),
+    "quality.issue.invalid_date": (
+        "Missing or impossible dates",
+        "Datas que faltan ou imposibles",
+        "Fechas que faltan o imposibles",
+    ),
+    "quality.issue.date_out_of_range": (
+        "Dates too old or in the future",
+        "Datas demasiado antigas ou futuras",
+        "Fechas demasiado antiguas o futuras",
+    ),
+    "quality.issue.invalid_quantity": (
+        "Quantities that are missing, ambiguous or not whole",
+        "Cantidades que faltan, ambiguas ou non enteiras",
+        "Cantidades que faltan, ambiguas o no enteras",
+    ),
+    "quality.issue.invalid_closing_stock": (
+        "Closing stock not valid, treated as unknown",
+        "Stock ao peche non válido, tómase como descoñecido",
+        "Stock al cierre no válido, se toma como desconocido",
+    ),
+    "quality.issue.invalid_available_stock": (
+        "Available stock not valid, treated as unknown",
+        "Stock dispoñible non válido, tómase como descoñecido",
+        "Stock disponible no válido, se toma como desconocido",
+    ),
+    "quality.issue.impossible_return": (
+        "Returns larger than recent sales: input errors",
+        "Devolucións maiores ca as vendas recentes: erros",
+        "Devoluciones mayores que las ventas recientes: errores",
+    ),
+    "quality.issue.returns": (
+        "Returns, kept apart from sales",
+        "Devolucións, separadas das vendas",
+        "Devoluciones, separadas de las ventas",
+    ),
+    "quality.issue.exact_duplicates": (
+        "Repeated rows, removed",
+        "Filas repetidas, eliminadas",
+        "Filas repetidas, eliminadas",
+    ),
+    "quality.issue.conflicting_duplicates": (
+        "Different rows for the same day: the last one is kept",
+        "Filas distintas para o mesmo día: queda a última",
+        "Filas distintas para el mismo día: queda la última",
+    ),
+    "quality.issue.rows_added_up": (
+        "Sales of the same day, added up",
+        "Vendas do mesmo día, sumadas",
+        "Ventas del mismo día, sumadas",
+    ),
+    "quality.issue.outliers": (
+        "Extreme sales, discarded: the day is left as unknown",
+        "Vendas extremas, descartadas: o día queda como descoñecido",
+        "Ventas extremas, descartadas: el día queda como desconocido",
+    ),
+    "quality.issue.long_gaps": (
+        "Days inside long gaps without any sale in the store",
+        "Días en ocos longos sen ningunha venda na tenda",
+        "Días en huecos largos sin ninguna venta en la tienda",
+    ),
+    "quality.issue.late_products": (
+        "Products that start later than the file",
+        "Produtos que empezan máis tarde ca o ficheiro",
+        "Productos que empiezan más tarde que el archivo",
+    ),
+    "quality.issue.days_filled": (
+        "Days without a row, filled with 0 sales",
+        "Días sen fila, cubertos con 0 vendas",
+        "Días sin fila, rellenados con 0 ventas",
+    ),
+    "quality.issue.days_unknown": (
+        "Unknown days, left out instead of counted as 0",
+        "Días descoñecidos, excluídos en vez de contar como 0",
+        "Días desconocidos, excluidos en vez de contar como 0",
+    ),
+    "quality.issue.invalid_cost": (
+        "Unit cost missing or not positive",
+        "Custo unitario que falta ou non é positivo",
+        "Coste unitario que falta o no es positivo",
+    ),
+    "quality.issue.default_order_cost": (
+        "Order cost missing: default used",
+        "Falta o custo de pedido: úsase o valor por defecto",
+        "Falta el coste de pedido: se usa el valor por defecto",
+    ),
+    "quality.issue.default_holding_rate": (
+        "Holding cost missing: default used",
+        "Falta o custo de almacenamento: úsase o valor por defecto",
+        "Falta el coste de almacenamiento: se usa el valor por defecto",
+    ),
+    "quality.issue.default_current_stock": (
+        "Current stock missing: 0 used",
+        "Falta o stock actual: úsase 0",
+        "Falta el stock actual: se usa 0",
+    ),
+    "quality.issue.invalid_unit_price": (
+        "Price not valid, ignored",
+        "Prezo non válido, ignorado",
+        "Precio no válido, ignorado",
+    ),
+    "quality.issue.invalid_unit_volume": (
+        "Volume not valid, ignored",
+        "Volume non válido, ignorado",
+        "Volumen no válido, ignorado",
+    ),
+    "quality.issue.invalid_min_order_qty": (
+        "Minimum order not valid, ignored",
+        "Pedido mínimo non válido, ignorado",
+        "Pedido mínimo no válido, ignorado",
+    ),
+    "quality.issue.invalid_order_multiple": (
+        "Units per box not valid, ignored",
+        "Unidades por caixa non válidas, ignoradas",
+        "Unidades por caja no válidas, ignoradas",
+    ),
+    "quality.issue.repeated_products": (
+        "Repeated products: the last row is kept",
+        "Produtos repetidos: queda a última fila",
+        "Productos repetidos: queda la última fila",
+    ),
+    "quality.issue.invalid_receipt": (
+        "Receipt dates that cannot be read",
+        "Datas de entrega ilexibles",
+        "Fechas de entrega ilegibles",
+    ),
+    "quality.issue.received_before_ordered": (
+        "Orders received before they were placed",
+        "Pedidos recibidos antes de facerse",
+        "Pedidos recibidos antes de hacerse",
+    ),
+    "quality.issue.inconsistent_lead_time": (
+        "Lead time does not match the dates: the dates are used",
+        "O prazo non cadra coas datas: úsanse as datas",
+        "El plazo no cuadra con las fechas: se usan las fechas",
+    ),
+    "quality.issue.repeated_orders": (
+        "Repeated orders: the last row is kept",
+        "Pedidos repetidos: queda a última fila",
+        "Pedidos repetidos: queda la última fila",
+    ),
+    "quality.issue.in_transit": ("Orders in transit", "Pedidos en camiño", "Pedidos en camino"),
+    "quality.issue.in_transit_without_quantity": (
+        "Orders in transit without a quantity: not counted",
+        "Pedidos en camiño sen cantidade: non se contan",
+        "Pedidos en camino sin cantidad: no se cuentan",
+    ),
+    "quality.issue.unknown_products": (
+        "Products missing from the product file: left out",
+        "Produtos que non están no ficheiro de produtos: excluídos",
+        "Productos que no están en el archivo de productos: excluidos",
+    ),
+    "plan.intro": (
+        "Decides what to order today for all products at once, within your budget and space.",
+        "Decide que pedir hoxe de todos os produtos á vez, dentro do teu orzamento e espazo.",
+        "Decide qué pedir hoy de todos los productos a la vez, dentro de tu presupuesto y "
+        "espacio.",
+    ),
+    "plan.prompt": (
+        "Set your limits and run the optimization to see the plan.",
+        "Fixa os teus límites e executa a optimización para ver o plan.",
+        "Fija tus límites y ejecuta la optimización para ver el plan.",
+    ),
+    "plan.run": (
+        "Run batch optimization",
+        "Executar optimización por lotes",
+        "Ejecutar optimización por lotes",
+    ),
+    "plan.progress": (
+        "Simulating products: {done} of {total}",
+        "Simulando produtos: {done} de {total}",
+        "Simulando productos: {done} de {total}",
+    ),
+    "plan.budget": ("Maximum budget (€)", "Orzamento máximo (€)", "Presupuesto máximo (€)"),
+    "plan.budget.help": (
+        "Purchase value of today’s orders. Fixed order costs are not included.",
+        "Valor de compra dos pedidos de hoxe. Non inclúe os custos fixos por pedido.",
+        "Valor de compra de los pedidos de hoy. No incluye los costes fijos por pedido.",
+    ),
+    "plan.space": ("Maximum space (m³)", "Espazo máximo (m³)", "Espacio máximo (m³)"),
+    "plan.space.help": (
+        "Warehouse capacity. Counts current stock, orders in transit and the new orders, as if "
+        "nothing were sold before they arrive.",
+        "Capacidade do almacén. Conta o stock actual, os pedidos en camiño e os novos, coma se "
+        "non se vendese nada antes de recibilos.",
+        "Capacidad del almacén. Cuenta el stock actual, los pedidos en camino y los nuevos, como "
+        "si no se vendiera nada antes de recibirlos.",
+    ),
+    "plan.service": ("Service target (%)", "Obxectivo de servizo (%)", "Objetivo de servicio (%)"),
+    "plan.service.help": (
+        "Probability of not running out between the arrival of today’s order and the next one.",
+        "Probabilidade de non quedar sen stock entre a chegada do pedido de hoxe e a do seguinte.",
+        "Probabilidad de no quedarse sin stock entre la llegada del pedido de hoy y la del "
+        "siguiente.",
+    ),
+    "plan.review": (
+        "Days until the next order",
+        "Días ata o seguinte pedido",
+        "Días hasta el siguiente pedido",
+    ),
+    "plan.review.help": (
+        "When you will be able to order again. Today’s order must last until that one arrives.",
+        "Cando poderás volver pedir. O pedido de hoxe debe durar ata que chegue ese.",
+        "Cuándo podrás volver a pedir. El pedido de hoy debe durar hasta que llegue ese.",
+    ),
+    "plan.catalog": (
+        "Product data and other settings",
+        "Datos dos produtos e outros axustes",
+        "Datos de los productos y otros ajustes",
+    ),
+    "plan.catalog.help": (
+        "Edit any value before running. Changes made in the single-product view do not apply "
+        "here.",
+        "Edita calquera valor antes de executar. Os cambios feitos na vista dun produto non se "
+        "aplican aquí.",
+        "Edita cualquier valor antes de ejecutar. Los cambios hechos en la vista de un producto "
+        "no se aplican aquí.",
+    ),
+    "plan.price": ("Sale price (€)", "Prezo de venda (€)", "Precio de venta (€)"),
+    "plan.volume": ("Volume (m³/unit)", "Volume (m³/unidade)", "Volumen (m³/unidad)"),
+    "plan.moq": ("Minimum order", "Pedido mínimo", "Pedido mínimo"),
+    "plan.multiple": ("Units per box", "Unidades por caixa", "Unidades por caja"),
+    "plan.markup.help": (
+        "Only for products without a sale price.",
+        "Só para os produtos sen prezo de venda.",
+        "Solo para los productos sin precio de venta.",
+    ),
+    "plan.lead.mean": ("Lead time: mean (days)", "Prazo: media (días)", "Plazo: media (días)"),
+    "plan.lead.std": (
+        "Lead time: variability (± days)",
+        "Prazo: variabilidade (± días)",
+        "Plazo: variabilidad (± días)",
+    ),
+    "plan.lead.help": (
+        "Only for products without received orders.",
+        "Só para os produtos sen pedidos recibidos.",
+        "Solo para los productos sin pedidos recibidos.",
+    ),
+    "plan.cover": (
+        "Excess stock above (days of demand)",
+        "Exceso de stock a partir de (días de demanda)",
+        "Exceso de stock a partir de (días de demanda)",
+    ),
+    "plan.cover.help": (
+        "The reorder point is always kept, even if it covers more days.",
+        "O punto de pedido consérvase sempre, aínda que cubra máis días.",
+        "El punto de pedido se conserva siempre, aunque cubra más días.",
+    ),
+    "plan.orders": ("Recommended purchases", "Compras recomendadas", "Compras recomendadas"),
+    "plan.met": (
+        "Every product reaches the {target} target.",
+        "Todos os produtos chegan ao obxectivo do {target}.",
+        "Todos los productos llegan al objetivo del {target}.",
+    ),
+    "plan.unmet": (
+        "The limits do not allow every product to reach {target}. Below the target: {cuts}. "
+        "Missing for all of them: {missing}.",
+        "Os límites non permiten que todos os produtos cheguen ao {target}. Por debaixo do "
+        "obxectivo: {cuts}. Para cubrilos todos faltan: {missing}.",
+        "Los límites no permiten que todos los productos lleguen al {target}. Por debajo del "
+        "objetivo: {cuts}. Para cubrirlos todos faltan: {missing}.",
+    ),
+    "plan.cut.item": (
+        "{name} ({given} of {wanted} units)",
+        "{name} ({given} de {wanted} uds)",
+        "{name} ({given} de {wanted} uds)",
+    ),
+    "plan.extra.budget": (
+        "{amount} of budget",
+        "{amount} de orzamento",
+        "{amount} de presupuesto",
+    ),
+    "plan.extra.space": (
+        "{amount} m³ of space",
+        "{amount} m³ de espazo",
+        "{amount} m³ de espacio",
+    ),
+    "plan.and": (" and ", " e ", " y "),
+    "plan.not_optimal": (
+        "The solver ran out of time: the plan respects the limits, but a better one may exist.",
+        "O cálculo esgotou o tempo: o plan respecta os límites, pero podería haber un mellor.",
+        "El cálculo agotó el tiempo: el plan respeta los límites, pero podría haber uno mejor.",
+    ),
+    "plan.status.full": ("Best lot", "Lote óptimo", "Lote óptimo"),
+    "plan.status.smaller_lot": (
+        "Smaller lot, target met",
+        "Lote menor, cumpre o obxectivo",
+        "Lote menor, cumple el objetivo",
+    ),
+    "plan.status.trimmed": (
+        "Cut, below target",
+        "Recortado, baixo o obxectivo",
+        "Recortado, bajo el objetivo",
+    ),
+    "plan.status.postponed": (
+        "Not ordered, below target",
+        "Sen pedir, baixo o obxectivo",
+        "Sin pedir, bajo el objetivo",
+    ),
+    "plan.status.not_needed": ("No order needed", "Non fai falta pedir", "No hace falta pedir"),
+    "plan.col.target": (
+        "Needed for the target",
+        "Necesario para o obxectivo",
+        "Necesario para el objetivo",
+    ),
+    "plan.col.target.help": (
+        "Smallest order that reaches the service target.",
+        "Pedido máis pequeno que chega ao obxectivo de servizo.",
+        "Pedido más pequeño que llega al objetivo de servicio.",
+    ),
+    "plan.col.status": ("Status", "Estado", "Estado"),
+    "plan.col.spend": ("Spend", "Gasto", "Gasto"),
+    "plan.col.before": ("Risk without ordering", "Risco sen pedir", "Riesgo sin pedir"),
+    "plan.col.after": ("Risk with the plan", "Risco co plan", "Riesgo con el plan"),
+    "plan.col.risk.help": (
+        "Probability of running out between the arrival of today’s order and the next one.",
+        "Probabilidade de quedar sen stock entre a chegada do pedido de hoxe e a do seguinte.",
+        "Probabilidad de quedarse sin stock entre la llegada del pedido de hoy y la del "
+        "siguiente.",
+    ),
+    "plan.col.margin": ("Margin at risk", "Marxe en risco", "Margen en riesgo"),
+    "plan.col.margin.help": (
+        "Expected loss if nothing is ordered today.",
+        "Perda esperada se hoxe non se pide nada.",
+        "Pérdida esperada si hoy no se pide nada.",
+    ),
+    "plan.col.transit": ("In transit", "En camiño", "En camino"),
+    "plan.metric.spend": ("Spend today", "Gasto de hoxe", "Gasto de hoy"),
+    "plan.metric.saving": (
+        "Less capital than ordering separately",
+        "Menos capital ca pedindo por separado",
+        "Menos capital que pidiendo por separado",
+    ),
+    "plan.metric.saving.help": (
+        "Difference with using the reorder point and economic lot of each product, without "
+        "limits.",
+        "Diferenza fronte a usar o punto de pedido e o lote económico de cada produto, sen "
+        "límites.",
+        "Diferencia frente a usar el punto de pedido y el lote económico de cada producto, sin "
+        "límites.",
+    ),
+    "plan.metric.saved.help": (
+        "Expected margin that would be lost if nothing were ordered today.",
+        "Marxe esperada que se perdería se hoxe non se pedise nada.",
+        "Margen esperado que se perdería si hoy no se pidiera nada.",
+    ),
+    "plan.download": ("Download plan (CSV)", "Descargar plan (CSV)", "Descargar plan (CSV)"),
+    "file.plan": ("purchase-plan", "plan-de-compras", "plan-de-compras"),
+    "plan.csv.code": ("Code", "Código", "Código"),
+    "plan.csv.volume": ("Volume (m³)", "Volume (m³)", "Volumen (m³)"),
+    "plan.usage": ("Budget and space", "Orzamento e espazo", "Presupuesto y espacio"),
+    "plan.usage.alt": (
+        "Budget and space used by each policy against the limits; the plan spends {spend}",
+        "Orzamento e espazo que usa cada política fronte aos límites; o plan gasta {spend}",
+        "Presupuesto y espacio que usa cada política frente a los límites; el plan gasta {spend}",
+    ),
+    "plan.chart.budget": ("Budget", "Orzamento", "Presupuesto"),
+    "plan.chart.space": ("Warehouse space", "Espazo no almacén", "Espacio en el almacén"),
+    "plan.chart.stored": (
+        "In stock and in transit",
+        "En stock e en camiño",
+        "En stock y en camino",
+    ),
+    "plan.chart.order": ("New orders", "Pedidos novos", "Pedidos nuevos"),
+    "plan.chart.over": ("Exceeds the limit", "Supera o límite", "Supera el límite"),
+    "plan.chart.limit": ("Limit", "Límite", "Límite"),
+    "plan.compare": (
+        "Comparison with other policies",
+        "Comparación con outras políticas",
+        "Comparación con otras políticas",
+    ),
+    "plan.compare.caption": (
+        "All policies face the same simulated demand. Losses before today’s orders can arrive "
+        "are the same for all and are left out of the margin.",
+        "Todas as políticas afrontan a mesma demanda simulada. As perdas anteriores á chegada "
+        "dos pedidos de hoxe son iguais para todas e non entran na marxe.",
+        "Todas las políticas afrontan la misma demanda simulada. Las pérdidas anteriores a la "
+        "llegada de los pedidos de hoy son iguales para todas y no entran en el margen.",
+    ),
+    "plan.policy.nothing": ("Order nothing", "Non pedir nada", "No pedir nada"),
+    "plan.policy.independent": (
+        "Each product separately",
+        "Cada produto por separado",
+        "Cada producto por separado",
+    ),
+    "plan.policy.trimmed": (
+        "Same, cut evenly to fit",
+        "Igual, recortado a partes iguais",
+        "Igual, recortado a partes iguales",
+    ),
+    "plan.policy.optimized": ("Optimized plan", "Plan optimizado", "Plan optimizado"),
+    "plan.col.policy": ("Policy", "Política", "Política"),
+    "plan.col.fits": ("Within limits", "Dentro dos límites", "Dentro de los límites"),
+    "plan.yes": ("Yes", "Si", "Sí"),
+    "plan.no": ("No", "Non", "No"),
+    "plan.col.fill": (
+        "Weighted fill rate",
+        "Demanda servida ponderada",
+        "Demanda servida ponderada",
+    ),
+    "plan.col.fill.help": (
+        "Share of demand served until the next order arrives, weighted by sales value. Includes "
+        "days before today’s order can arrive.",
+        "Parte da demanda servida ata que chegue o seguinte pedido, ponderada polo valor das "
+        "vendas. Inclúe os días anteriores á chegada do pedido de hoxe.",
+        "Parte de la demanda servida hasta que llegue el siguiente pedido, ponderada por el "
+        "valor de las ventas. Incluye los días anteriores a la llegada del pedido de hoy.",
+    ),
+    "plan.col.saved": (
+        "Margin loss avoided",
+        "Perda de marxe evitada",
+        "Pérdida de margen evitada",
+    ),
+    "plan.col.below": (
+        "Products below target",
+        "Produtos baixo o obxectivo",
+        "Productos bajo el objetivo",
+    ),
+    "plan.excess": ("Idle capital", "Capital morto", "Capital muerto"),
+    "plan.excess.none": (
+        "No product has excess stock above {days} days of demand.",
+        "Ningún produto ten exceso de stock por riba de {days} días de demanda.",
+        "Ningún producto tiene exceso de stock por encima de {days} días de demanda.",
+    ),
+    "plan.excess.total": (
+        "Up to {amount} could be released from stock above {days} days of demand, saving "
+        "{saving} a year in holding costs.",
+        "Poderíanse liberar ata {amount} do stock que supera os {days} días de demanda, e "
+        "aforrar {saving} ao ano en almacenamento.",
+        "Se podrían liberar hasta {amount} del stock que supera los {days} días de demanda, y "
+        "ahorrar {saving} al año en almacenamiento.",
+    ),
+    "plan.col.cover": ("Days of cover", "Días de cobertura", "Días de cobertura"),
+    "plan.col.cover.help": (
+        "Empty if the product has no demand.",
+        "Baleiro se o produto non ten demanda.",
+        "Vacío si el producto no tiene demanda.",
+    ),
+    "plan.col.excess": ("Excess units", "Unidades de máis", "Unidades de más"),
+    "plan.col.release": ("Capital to release", "Capital liberable", "Capital liberable"),
+    "plan.hidden": (
+        "Demand hidden by stockouts",
+        "Demanda oculta polas roturas",
+        "Demanda oculta por las roturas",
+    ),
+    "plan.hidden.caption": (
+        "Sales on days that ended without stock are only a minimum. The plan uses the corrected "
+        "demand.",
+        "As vendas dos días que remataron sen stock son só un mínimo. O plan usa a demanda "
+        "corrixida.",
+        "Las ventas de los días que terminaron sin stock son solo un mínimo. El plan usa la "
+        "demanda corregida.",
+    ),
+    "plan.col.days": ("Censored days", "Días censurados", "Días censurados"),
+    "plan.col.observed": (
+        "Units sold per day",
+        "Unidades vendidas ao día",
+        "Unidades vendidas al día",
+    ),
+    "plan.col.corrected": (
+        "Estimated demand per day",
+        "Demanda estimada ao día",
+        "Demanda estimada al día",
+    ),
+    "plan.col.change": ("Correction", "Corrección", "Corrección"),
 }
 
 
