@@ -95,15 +95,17 @@ def store_products(data: CleanData) -> dict[str, StoreProduct]:
 
 
 def load_products(
-    session: Session, only: set[str] | None = None
+    session: Session, only: set[str] | None = None, shop_id: int | None = None
 ) -> tuple[dict[str, StoreProduct], dict[str, str]]:
-    """The same as ``store_products``, from the database. Also says why others are left out."""
+    """``store_products`` for one shop of the database. Also says why others are left out."""
     histories, skipped = {}, {}
-    for product in list_products(session):
+    for product in list_products(session, shop_id):
         if only is not None and product.product_id not in only:
             continue
         try:
-            histories[product.product_id] = load_history(session, product.product_id)
+            histories[product.product_id] = load_history(
+                session, product.product_id, shop_id
+            )
         except ValueError as error:  # no sales
             skipped[product.product_id] = str(error)
     today = max((h.data_until for h in histories.values()), default=None)

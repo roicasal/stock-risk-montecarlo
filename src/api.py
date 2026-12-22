@@ -2,15 +2,15 @@
 
 Usage: ``uvicorn src.api:app``, then open http://localhost:8000/docs
 
-It uses the database of ``DATABASE_URL`` (SQLite by default). There is no authentication: keep it
-on a private network or behind a gateway that adds it.
+It uses the database of ``DATABASE_URL`` (SQLite by default). With ``AUTH_MODE=shopify``, every
+request is authenticated and only reaches the data of its shop. The default, ``AUTH_MODE=local``,
+has no authentication and is only for development: see ``src.shopify_auth``.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Iterator
 from functools import lru_cache
 from typing import Annotated, Literal
 
@@ -32,6 +32,8 @@ from src.optimizer import (
 )
 from src.pipeline import ingest
 from src.portfolio import StoreProduct, load_products
+from src.shopify_auth import check_configuration, get_current_shop, get_session, router
+from src.shopify_security import ConfigurationError
 from src.simulation import DemandModel, fit_demand, fit_lead_time, lead_time_from_moments
 
 logger = logging.getLogger(__name__)
@@ -250,7 +252,11 @@ def _read(file: UploadFile | None) -> bytes | None:
 
 
 def create_app(database_url: str | None = None) -> FastAPI:
-    """Build the application. The database is reached on the first request, not on import."""
+    """Build the application. The database is reached on the first request, not on import.
+
+    Raises ``ConfigurationError`` if ``AUTH_MODE=shopify`` and a setting is missing.
+    """
+    mode = check_configuration()
     app = FastAPI(
         title="Stock risk API", version="1.0.0",
         description="Load sales, forecast demand, watch for drift and plan purchases.",
@@ -263,9 +269,13 @@ def create_app(database_url: str | None = None) -> FastAPI:
                 state["engine"] = get_engine(database_url)
             return state["engine"]
 
-    def session() -> Iterator[Session]:
-        with Session(engine()) as open_session:
-            yield open_session
+    app.state.get_engine, app.state.auth_mode = engine, mode
+    app.include_router(router)
+
+    @app.exception_handler(ConfigurationError)
+    def not_configured(_request: Request, error: ConfigurationError) -> JSONResponse:
+        logger.error("Configuration error: %s", error)  # names of variables, never values
+        return JSONResponse({"detail": "Shopify is not configured on this server"}, 503)
 
     @app.exception_handler(SQLAlchemyError)
     @app.exception_handler(ModuleNotFoundError)
@@ -295,6 +305,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
             return JSONResponse(body.model_dump(), 503)
 
     @app.post("/ingest", tags=["data"], responses={
+        401: {"model": Problem}, 403: {"model": Problem},
         413: {"model": Problem}, 422: {"description": "Unusable files; nothing is stored"},
         503: {"model": Problem},
     })
@@ -304,7 +315,8 @@ def create_app(database_url: str | None = None) -> FastAPI:
         orders: Annotated[UploadFile | None, File(description="Supplier orders CSV")] = None,
         min_quality: Annotated[float, Query(
             ge=0, le=100, description="Reject everything below this score")] = 0,
-        db: Session = Depends(session),
+        shop_id: int = Depends(get_current_shop),
+        db: Session = Depends(get_session),
     ) -> IngestResponse:
         """Validate, clean and load one or more CSV files.
 
@@ -313,11 +325,12 @@ def create_app(database_url: str | None = None) -> FastAPI:
         """
         with db.begin():
             result = ingest(db, sales=_read(sales), products=_read(products),
-                            orders=_read(orders), min_quality=min_quality)
+                            orders=_read(orders), min_quality=min_quality, shop_id=shop_id)
         return IngestResponse(new_rows=result.new_rows, data_quality_score=result.score,
                               reports=result.reports)
 
     @app.get("/products/{sku}/forecast", tags=["analysis"], responses={
+        401: {"model": Problem}, 403: {"model": Problem},
         404: {"model": Problem}, 409: {"model": Problem, "description": "Not enough history"},
         503: {"model": Problem},
     })
@@ -328,13 +341,14 @@ def create_app(database_url: str | None = None) -> FastAPI:
             ge=MIN_FIT_DAYS, le=MAX_HISTORY_DAYS,
             description="Fit only the last days, for instance after drift",
         )] = None,
-        db: Session = Depends(session),
+        shop_id: int = Depends(get_current_shop),
+        db: Session = Depends(get_session),
     ) -> Forecast:
         """Fitted model, demand corrected for stockouts, daily forecast and drift report.
 
         Drift is always checked on the whole history.
         """
-        found, skipped = load_products(db, {sku})
+        found, skipped = load_products(db, {sku}, shop_id)
         if sku in skipped:
             raise HTTPException(409, skipped[sku])
         if sku not in found:
@@ -368,18 +382,20 @@ def create_app(database_url: str | None = None) -> FastAPI:
         )
 
     @app.post("/optimize", tags=["analysis"], responses={
+        401: {"model": Problem}, 403: {"model": Problem},
         409: {"model": Problem, "description": "No product can be planned"},
         503: {"model": Problem},
     })
     def optimize(
-        request: OptimizeRequest, db: Session = Depends(session)
+        request: OptimizeRequest, shop_id: int = Depends(get_current_shop),
+        db: Session = Depends(get_session),
     ) -> OptimizeResponse:
         """What to order today of every product, within a budget and a space limit.
 
         Solved exactly as a mixed-integer program. Also compares the plan with simpler policies
         and lists idle capital. Nothing is stored.
         """
-        products, skipped = load_products(db)
+        products, skipped = load_products(db, shop_id=shop_id)
         items, warnings = [], []
         for pid, product in products.items():
             sales, available = _recent(product, request.history_days)

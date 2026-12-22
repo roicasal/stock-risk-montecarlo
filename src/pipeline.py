@@ -121,12 +121,12 @@ def validate_and_clean(
     return data
 
 
-def store(session: Session, data: CleanData) -> dict[str, int]:
+def store(session: Session, data: CleanData, shop_id: int | None = None) -> dict[str, int]:
     """Load the clean tables; return the number of new rows in each one."""
     return {
-        "products": upsert_products(session, data.products.data),
-        "daily_sales": upsert_sales(session, data.sales.data),
-        "purchase_orders": upsert_orders(session, data.orders.data),
+        "products": upsert_products(session, data.products.data, shop_id),
+        "daily_sales": upsert_sales(session, data.sales.data, shop_id),
+        "purchase_orders": upsert_orders(session, data.orders.data, shop_id),
     }
 
 
@@ -145,16 +145,16 @@ class IngestResult:
 
 def ingest(
     session: Session, *, sales=None, products=None, orders=None,
-    config: CleaningConfig | None = None, min_quality: float = 0.0,
+    config: CleaningConfig | None = None, min_quality: float = 0.0, shop_id: int | None = None,
 ) -> IngestResult:
-    """Clean and load any subset of the three files into a database that may hold data already.
+    """Clean and load any subset of the three files for a shop that may have data already.
 
-    Sales and orders must belong to products of the file or of the database. The caller owns the
+    Sales and orders must belong to products of the file or of that shop. The caller owns the
     transaction: if this raises, roll it back and nothing is stored.
     """
     if sales is None and products is None and orders is None:
         raise DataValidationError("No file was given")
-    known = {product.product_id for product in list_products(session)}
+    known = {product.product_id for product in list_products(session, shop_id)}
     loads = []
     if products is not None:
         master = clean_products(products, config, "products")
@@ -180,7 +180,9 @@ def ingest(
         raise DataValidationError(
             f"Data quality {outcome.score:.1f} is below the required {min_quality:.1f}"
         )
-    outcome.new_rows = {name: upsert(session, result.data) for name, result, upsert in loads}
+    outcome.new_rows = {
+        name: upsert(session, result.data, shop_id) for name, result, upsert in loads
+    }
     return outcome
 
 
@@ -206,6 +208,7 @@ def recommend(
     if demand.mean > 0:
         order_today = int(order_quantity(position, metrics.reorder_point, metrics.order_qty))
     return RecommendationRun(
+        shop_id=product.shop_id,
         batch_id=batch_id,
         product_id=product.product_id,
         data_until=history.data_until.date(),
@@ -234,9 +237,11 @@ def recommend(
 
 def run_pipeline(
     sales, products, orders, *, url: str | None = None, config: CleaningConfig | None = None,
-    min_quality: float = 0.0, **options,
+    min_quality: float = 0.0, shop_id: int | None = None, **options,
 ) -> PipelineResult:
-    """Run every step. ``options`` are those of ``recommend``.
+    """Run every step for one shop; by default, the local one.
+
+    ``options`` are those of ``recommend``.
 
     Nothing is stored if the quality score is below ``min_quality``. Each load is a single
     transaction: it is stored whole or not at all.
@@ -250,12 +255,12 @@ def run_pipeline(
     engine = get_engine(url)
     try:
         with Session(engine) as session, session.begin():
-            new_rows = store(session, data)
+            new_rows = store(session, data, shop_id)
         skipped, rows = {}, []
         with Session(engine) as session, session.begin():
-            for product in list_products(session):
+            for product in list_products(session, shop_id):
                 try:
-                    history = load_history(session, product.product_id)
+                    history = load_history(session, product.product_id, shop_id)
                     if not len(history.lead_times):
                         raise ValueError(f"{product.product_id}: no received orders")
                 except ValueError as error:
@@ -267,7 +272,7 @@ def run_pipeline(
                 session.add(run)
                 rows.append({"name": product.name} | {
                     c.name: getattr(run, c.name) for c in RecommendationRun.__table__.columns
-                    if c.name not in ("id", "created_at")
+                    if c.name not in ("id", "shop_id", "created_at")
                 })
     finally:
         engine.dispose()

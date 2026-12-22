@@ -1,7 +1,7 @@
 # docker compose up --build
 #   app  http://localhost:8501
 #   api  http://localhost:8000/docs
-# Ports are only open to this computer: the API has no authentication.
+# Ports are only open to this computer: with AUTH_MODE=local the API has no authentication.
 
 x-database: &database
   DATABASE_URL: postgresql://stock@db:5432/stock
@@ -27,7 +27,14 @@ services:
   api:
     build: .
     command: ["uvicorn", "src.api:app", "--host", "0.0.0.0", "--port", "8000"]
-    environment: *database
+    environment:
+      <<: *database
+      AUTH_MODE: ${AUTH_MODE:-local}
+      SHOPIFY_API_KEY: ${SHOPIFY_API_KEY:-}
+      SHOPIFY_API_SECRET: ${SHOPIFY_API_SECRET:-}
+      SHOPIFY_SCOPES: ${SHOPIFY_SCOPES:-}
+      SHOPIFY_APP_URL: ${SHOPIFY_APP_URL:-}
+      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-}
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     depends_on:

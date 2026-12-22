@@ -84,7 +84,8 @@ def test_unreachable_database_is_503_without_leaking_the_url():
 def test_documentation(client):
     assert client.get("/docs").status_code == 200
     assert set(client.get("/openapi.json").json()["paths"]) == {
-        "/health", "/ingest", "/products/{sku}/forecast", "/optimize"}
+        "/health", "/ingest", "/products/{sku}/forecast", "/optimize", "/auth/install",
+        "/auth/callback"}
 
 
 # --- ingest ---------------------------------------------------------------------

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from src.data_generator import generate_stockout_dataset
 from src.data_validation import DataValidationError, clean_products
-from src.database import Product, get_engine, upsert_products
+from src.database import Product, default_shop, get_engine, upsert_products
 from src.i18n import TEXTS, Translator
 from src.optimizer import optimize_portfolio
 from src.pipeline import validate_and_clean
@@ -55,11 +55,11 @@ def test_old_database_is_upgraded(tmp_path):
     engine = get_engine(url)
     assert set(NEW) <= {c["name"] for c in inspect(engine).get_columns("products")}
     with Session(engine) as session:
-        assert session.get(Product, "A").unit_volume is None
+        assert session.get(Product, (default_shop(session).id, "A")).unit_volume is None
         upsert_products(session, clean_products(b"sku,cost,volume,moq\nA,3,0.5,6").data)
         upsert_products(session, clean_products(b"sku,cost\nA,4").data)  # does not know them
         session.commit()
-        product = session.get(Product, "A")
+        product = session.get(Product, (default_shop(session).id, "A"))
         assert (product.unit_cost, product.unit_volume, product.min_order_qty) == (4, 0.5, 6)
     engine.dispose()
 

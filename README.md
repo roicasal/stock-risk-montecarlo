@@ -210,6 +210,19 @@ curl -X POST "http://localhost:8000/optimize" -H "Content-Type: application/json
 `docker compose down` stops everything and keeps the data; adding `-v` deletes it. To change the
 password or the ports, copy `.env.example` to `.env` before the first start.
 
+### Several shops and Shopify
+
+Work in progress: the database and the API are ready for several shops, but nothing is read from
+Shopify yet.
+
+- **Isolation:** every key starts with `shop_id` and every query filters by it. A database made
+  before shops existed is upgraded on the first connection, and its rows go to a default shop.
+- **`AUTH_MODE=local` (default):** no authentication, every request is the default shop. Only for
+  development.
+- **`AUTH_MODE=shopify`:** each request needs a Shopify session token and only reaches the data of
+  its shop. Shops install the app at `/auth/install?shop=my-store.myshopify.com`, and their access
+  tokens are stored encrypted. The variables are in `.env.example`.
+
 ### Without Docker
 
 Requires Python 3.10 or later.
@@ -288,6 +301,8 @@ src/optimizer.py         purchase plan under budget and space, idle capital
 src/portfolio.py         from clean files to a purchase plan
 src/drift.py             drift checks on demand and lead times
 src/api.py               REST API
+src/shopify_auth.py      Shopify OAuth and the shop of each request
+src/shopify_security.py  token encryption, HMAC and session tokens
 src/backtest.py          rolling backtest
 src/censoring_experiment.py   bias caused by stockouts
 src/drift_experiment.py  false alarms and power of the drift checks
@@ -314,8 +329,8 @@ results/                 backtest report, charts and CSV files
   fixed number of days (7 by default) and does not plan later budgets or shelf life.
 - **Drift is reported, not acted on.** The model is always fitted to the whole history. After a
   change, ask the API for `history_days` to use only recent data. Checks run when requested.
-- **The API has no authentication.** Compose only opens it to the local computer. Add a gateway
-  with HTTPS and access control before exposing it.
+- **The API has no authentication by default.** Compose only opens it to the local computer. Set
+  `AUTH_MODE=shopify` and serve it over HTTPS before exposing it.
 - **Space is counted conservatively,** as if nothing were sold before the orders arrive.
 - **Part of the advantage is not about distributions:** it comes from accounting for the gap
   between the reorder point and the stock actually left when ordering.

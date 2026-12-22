@@ -16,8 +16,8 @@ from sqlalchemy.orm import Session
 
 from src.data_validation import clean_orders, clean_products, clean_sales
 from src.database import (
-    DEFAULT_PATH, Base, DailySale, PurchaseOrder, database_url, get_engine, load_history,
-    upsert_orders, upsert_products, upsert_sales,
+    DEFAULT_PATH, Base, DailySale, PurchaseOrder, database_url, default_shop, get_engine,
+    load_history, upsert_orders, upsert_products, upsert_sales,
 )
 from src.simulation import fit_demand, fit_lead_time
 
@@ -63,7 +63,7 @@ def rows(session, table):
 
 def get_sale(session, day):
     session.expire_all()
-    return session.get(DailySale, ("A", date.fromisoformat(day)))
+    return session.get(DailySale, (default_shop(session).id, "A", date.fromisoformat(day)))
 
 
 def test_loading_twice_changes_nothing(session):
@@ -105,7 +105,8 @@ def test_order_receipt_arrives_later_and_is_not_lost(session):
     upsert_orders(session, received)
     upsert_orders(session, ORDERS)  # an older file does not reopen it
     session.expire_all()
-    assert session.get(PurchaseOrder, "3").received_date == date(2025, 1, 9)
+    order = session.get(PurchaseOrder, (default_shop(session).id, "3"))
+    assert order.received_date == date(2025, 1, 9)
 
 
 def test_history_feeds_the_engine(session):
@@ -140,6 +141,7 @@ def test_missing_history(session):
 def test_database_enforces_integrity(session, row):
     load(session)
     values = {c.name: getattr(row, c.name) for c in row.__table__.columns}
+    values["shop_id"] = default_shop(session).id
     with pytest.raises(IntegrityError):
         session.execute(row.__table__.insert().values(**values))
     session.rollback()
@@ -150,7 +152,7 @@ def test_schema_has_keys_and_indexes(session):
     assert set(inspector.get_table_names()) >= {
         "products", "daily_sales", "purchase_orders", "recommendation_runs"}
     assert inspector.get_pk_constraint("daily_sales")["constrained_columns"] == [
-        "product_id", "date"]
+        "shop_id", "product_id", "date"]
     for table in ("daily_sales", "purchase_orders", "recommendation_runs"):
         assert inspector.get_foreign_keys(table) and inspector.get_indexes(table)
 
