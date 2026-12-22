@@ -6,7 +6,13 @@ Writes three CSV files to ``data/``:
 * ``lead_times.csv``     -> product_id, order_date, receipt_date, lead_time_days
 * ``products.csv``       -> costs and current stock of each product
 
+With ``--stockouts`` the sales come from a store that runs out of stock: they are cut when
+the shelf is empty and a ``closing_stock`` column is added. The order file then holds the
+store's own orders, including those still in transit. ``--messy`` also writes
+``sales_messy.csv``, the same sales with the usual problems of a real export.
+
 Usage: ``python -m src.data_generator [--days 730] [--seed 42] [--out data]``
+       ``python -m src.data_generator --stockouts --messy --out data/stockouts``
 """
 
 from __future__ import annotations
@@ -158,17 +164,160 @@ def generate_dataset(
     )
 
 
+# --------------------------------------------------------------------------
+# Store with stockouts
+# --------------------------------------------------------------------------
+
+@dataclass
+class StockoutDataset:
+    """What a store records when it runs out of stock, plus the demand it never saw."""
+
+    sales: pd.DataFrame  # date, product_id, units_sold, closing_stock
+    orders: pd.DataFrame  # receipt_date is empty for orders in transit
+    products: pd.DataFrame
+    true_demand: pd.DataFrame  # date, product_id, demand
+
+
+def mean_daily_demand(spec: ProductSpec) -> float:
+    """Average daily demand of the generating process."""
+    if spec.demand_kind == "intermittent":
+        return spec.p_active * float(np.dot(spec.lot_sizes, spec.lot_probs))
+    return spec.mean
+
+
+def _run_store(
+    spec: ProductSpec, demand: np.ndarray, lead_times: np.ndarray, reorder_factor: float
+) -> tuple[np.ndarray, np.ndarray, int, list[tuple[int, int, int]]]:
+    """Return (sales, closing stock, final stock, orders as (day, lead time, units))."""
+    mean = mean_daily_demand(spec)
+    delay = spec.lt_delay_prob * (1 + spec.lt_delay_days) / 2
+    reorder_point = int(round(
+        reorder_factor * mean * (spec.lt_min + spec.lt_extra_mean + delay)
+    ))
+    annual_cost = spec.holding_rate * spec.unit_cost
+    lot = max(1, int(round(np.sqrt(2 * 365 * mean * spec.order_cost / annual_cost))))
+
+    n_days = len(demand)
+    sold, closing = np.empty(n_days, dtype=np.int64), np.empty(n_days, dtype=np.int64)
+    on_hand, on_order = reorder_point + lot, 0
+    arrivals: dict[int, int] = {}
+    orders = []
+    for t in range(n_days):
+        sold[t] = min(demand[t], on_hand)
+        closing[t] = on_hand - sold[t]  # counted before the evening delivery
+        received = arrivals.pop(t, 0)
+        on_hand = int(closing[t]) + received
+        on_order -= received
+        if on_hand + on_order <= reorder_point:
+            units = ((reorder_point - on_hand - on_order) // lot + 1) * lot
+            lead = int(lead_times[len(orders)])
+            orders.append((t, lead, units))
+            arrivals[t + lead] = arrivals.get(t + lead, 0) + units
+            on_order += units
+    return sold, closing, on_hand, orders
+
+
+def generate_stockout_dataset(
+    n_days: int = 730, seed: int = 42, start: str = "2024-01-01", reorder_factor: float = 0.5
+) -> StockoutDataset:
+    """Simulate a store that reorders too late, so part of the demand is never recorded.
+
+    Demand is the same as in ``generate_dataset`` with the same seed. The store reorders at
+    ``reorder_factor`` times the mean lead time demand: the lower, the more stockouts.
+    """
+    if n_days < 1 or reorder_factor < 0:
+        raise ValueError("n_days >= 1 and reorder_factor >= 0 are required")
+    dates = pd.date_range(start, periods=n_days, freq="D")
+    weekdays = dates.dayofweek.to_numpy()
+    sales, orders, truth = [], [], []
+    products = generate_dataset(1, seed, start)[2]
+
+    for spec, child in zip(PRODUCTS, np.random.SeedSequence(seed).spawn(len(PRODUCTS))):
+        rng = np.random.default_rng(child)
+        demand = generate_demand(spec, weekdays, rng)
+        lead_times = generate_lead_times(spec, n_days, rng)
+        sold, closing, stock, placed = _run_store(spec, demand, lead_times, reorder_factor)
+        base = {"date": dates, "product_id": spec.product_id}
+        sales.append(pd.DataFrame(base | {"units_sold": sold, "closing_stock": closing}))
+        truth.append(pd.DataFrame(base | {"demand": demand}))
+        products.loc[products["product_id"] == spec.product_id, "current_stock"] = stock
+
+        day, lead, units = np.array(placed, dtype=np.int64).reshape(-1, 3).T
+        received = day + lead < n_days
+        orders.append(pd.DataFrame({
+            "order_id": [f"{spec.product_id}-{i:04d}" for i in range(1, len(placed) + 1)],
+            "product_id": spec.product_id,
+            "order_date": dates[day],
+            "receipt_date": pd.Series(
+                dates[day] + pd.to_timedelta(lead, unit="D")
+            ).where(received),
+            "lead_time_days": pd.array(np.where(received, lead, 0), dtype="Int64"),
+            "quantity": units,
+        }))
+        orders[-1].loc[~received, "lead_time_days"] = pd.NA
+
+    return StockoutDataset(
+        pd.concat(sales, ignore_index=True), pd.concat(orders, ignore_index=True), products,
+        pd.concat(truth, ignore_index=True),
+    )
+
+
+def make_messy(sales: pd.DataFrame, seed: int = 0) -> pd.DataFrame:
+    """Damage a clean sales table the way real exports are: every cell becomes text.
+
+    Spanish headers, day-first dates, repeated rows, returns, typing errors and lost rows.
+    """
+    rng = np.random.default_rng(seed)
+    n = len(sales)
+    out = pd.DataFrame({
+        "Fecha": sales["date"].dt.strftime("%d/%m/%Y"),
+        "Código": sales["product_id"],
+        "Unidades vendidas": sales["units_sold"].astype(str),
+    })
+    if "closing_stock" in sales:
+        out["Stock final"] = sales["closing_stock"].astype(str)
+    units, few = "Unidades vendidas", max(1, n // 400)
+
+    def rows(size: int) -> np.ndarray:
+        return rng.choice(n, size=min(size, n), replace=False)
+
+    iso = rows(n // 20)
+    out.loc[iso, "Fecha"] = sales["date"].dt.strftime("%Y-%m-%d").iloc[iso]
+    spaced = rows(n // 20)
+    out.loc[spaced, "Código"] = " " + out["Código"].iloc[spaced].str.lower() + " "
+    sold = np.flatnonzero(sales["units_sold"].to_numpy() > 0)
+    typo = rng.choice(sold, size=min(few, len(sold)), replace=False)
+    out.loc[typo, units] = out[units].iloc[typo] + "00"  # 12 typed as 1200
+    out.loc[rows(few), units] = "n/a"
+    out.loc[rows(few), "Fecha"] = "31/02/2025"
+    returns = out.iloc[rng.choice(sold, size=min(few, len(sold)), replace=False)].copy()
+    returns[units] = "-1"
+    out = out.drop(index=rows(few))
+    return pd.concat([out, out.iloc[: 2 * few], returns], ignore_index=True)
+
+
 def main() -> None:
-    """Write the three CSV files."""
+    """Write the CSV files."""
     parser = argparse.ArgumentParser(description="Generate the synthetic data")
     parser.add_argument("--days", type=int, default=730)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path, default=Path("data"))
+    parser.add_argument("--stockouts", action="store_true",
+                        help="cut sales when stock runs out and add closing_stock")
+    parser.add_argument("--messy", action="store_true",
+                        help="also write sales_messy.csv, with typical export errors")
     args = parser.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=True)
-    names = ("sales_history.csv", "lead_times.csv", "products.csv")
-    for name, df in zip(names, generate_dataset(args.days, args.seed)):
+    if args.stockouts:
+        store = generate_stockout_dataset(args.days, args.seed)
+        tables = (store.sales, store.orders, store.products)
+    else:
+        tables = generate_dataset(args.days, args.seed)
+    files = dict(zip(("sales_history.csv", "lead_times.csv", "products.csv"), tables))
+    if args.messy:
+        files["sales_messy.csv"] = make_messy(tables[0], args.seed)
+    for name, df in files.items():
         df.to_csv(args.out / name, index=False, encoding="utf-8")
         print(f"{args.out / name}: {len(df)} rows")
 

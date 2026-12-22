@@ -20,8 +20,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy import optimize, stats
-from scipy.special import gammaln, xlogy
 
+from src.censoring import (
+    CENSORING_METHODS, censored_gof_pvalue, fit_censored_counts, kaplan_meier_pool,
+    weekly_profile_pvalue,
+)
+from src.distributions import log_pmf as _logpmf, tail_mean
 from src.i18n import Notice
 
 N_PATHS = 10_000
@@ -114,16 +118,6 @@ class DemandModel:
         return rng.poisson(lam)
 
 
-def _logpmf(k: np.ndarray, mu: np.ndarray, r: float) -> np.ndarray:
-    """log-pmf of Poisson (r = inf) or Negative Binomial; supports mu = 0."""
-    if np.isinf(r):
-        return xlogy(k, mu) - mu - gammaln(k + 1)
-    return (
-        gammaln(k + r) - gammaln(r) - gammaln(k + 1)
-        - r * np.log1p(mu / r) + xlogy(k, mu / (r + mu))
-    )
-
-
 def _fit_mu(x: np.ndarray, wd: np.ndarray, seasonal: bool) -> np.ndarray:
     """Weekday means: the MLE for both Poisson and NB with a common r."""
     if not seasonal:
@@ -187,7 +181,9 @@ def _gof_pvalue(
     return (exceed + 1) / (n_boot + 1)
 
 
-def fit_demand(sales, weekdays=None, seed: int = 0) -> DemandModel:
+def fit_demand(
+    sales, weekdays=None, seed: int = 0, *, available=None, censoring: str = "mle"
+) -> DemandModel:
     """Choose automatically between Poisson, Negative Binomial and empirical bootstrap.
 
     1. Kruskal-Wallis decides whether there is a weekly profile.
@@ -197,7 +193,14 @@ def fit_demand(sales, weekdays=None, seed: int = 0) -> DemandModel:
 
     ``sales`` can be a Series with a DatetimeIndex or any sequence; in the latter case
     ``weekdays`` (0 = Monday) is optional and defaults to starting on a Monday.
+
+    ``available`` holds the units that could have been sold each day (infinity or NaN if
+    unknown). Days whose sales reach it are censored: demand may have been higher. They are
+    handled according to ``censoring``: ``"mle"`` (censored likelihood, see
+    ``src.censoring``), ``"exclude"`` (drop them; still biased) or ``"ignore"``.
     """
+    if censoring not in CENSORING_METHODS:
+        raise ValueError(f"censoring must be one of {CENSORING_METHODS}")
     if weekdays is None:
         if isinstance(sales, pd.Series) and isinstance(sales.index, pd.DatetimeIndex):
             weekdays = sales.index.dayofweek
@@ -207,6 +210,13 @@ def fit_demand(sales, weekdays=None, seed: int = 0) -> DemandModel:
     wd = np.asarray(weekdays, dtype=np.int64)
     if wd.shape != x.shape or wd.min() < 0 or wd.max() > 6:
         raise ValueError("weekdays must match the series length and take values 0..6")
+    if available is not None and censoring != "ignore":
+        limit = np.asarray(available, dtype=float)
+        if limit.shape != x.shape:
+            raise ValueError("available must match the series length")
+        limit = np.maximum(np.where(np.isnan(limit), np.inf, limit), x)
+        if (x >= limit).any():
+            return _fit_censored_demand(x, wd, limit, censoring, seed)
 
     n, nonzero = len(x), int(np.count_nonzero(x))
     if nonzero == 0:
@@ -261,6 +271,99 @@ def fit_demand(sales, weekdays=None, seed: int = 0) -> DemandModel:
         chosen, mu, shape.get(chosen, np.inf), pools, seasonal,
         diagnostics={
             "n_days": n, "zero_share": 1 - nonzero / n,
+            "bic": {k: float(v) for k, v in bic.items()},
+            "gof_pvalue": pvalues, "lag1_autocorr": lag1,
+        },
+        warnings=warnings,
+    )
+
+
+def _fit_censored_demand(
+    x: np.ndarray, wd: np.ndarray, limit: np.ndarray, method: str, seed: int
+) -> DemandModel:
+    """Same selection as ``fit_demand``, for a history with censored days.
+
+    Every step has a censored counterpart: likelihood ratio test for the weekly profile,
+    censored MLE, censored goodness of fit and Kaplan-Meier instead of the bootstrap.
+    """
+    n, censored = len(x), x >= limit
+    n_censored = int(censored.sum())
+    common = {"n_days": n, "n_censored": n_censored, "censored_share": n_censored / n,
+              "observed_mean": float(x.mean())}
+    notice = Notice("censored_days", n=n_censored, share=round(100 * n_censored / n))
+
+    useful = limit > 0  # a day that opened without stock says nothing
+    if (censored | ~useful).all():  # demand has no upper bound: only a floor is known
+        mu = x[useful].mean() if useful.any() else 0.0
+        return DemandModel(
+            "poisson", np.full(7, float(mu)), warnings=[Notice("all_censored")],
+            diagnostics=common | {"zero_share": float((x == 0).mean()), "gof_pvalue": {}},
+        )
+    if method == "exclude":
+        model = fit_demand(x[~censored], wd[~censored], seed)
+        model.diagnostics |= common
+        model.warnings = [notice, *model.warnings]
+        return model
+
+    y, day, hidden, cap = x[useful], wd[useful], censored[useful], limit[useful]
+    nonzero = int(np.count_nonzero(y))
+    if nonzero == 0:
+        return DemandModel(
+            "poisson", np.zeros(7), diagnostics=common | {"zero_share": 1.0},
+            warnings=[notice, Notice("no_sales")],
+        )
+    warnings: list[str] = [notice]
+    seasonal = len(y) >= MIN_DAYS_SEASONALITY and weekly_profile_pvalue(y, hidden, day) < 0.01
+    n_mu = 7 if seasonal else 1
+    fits = {
+        kind: fit_censored_counts(y, hidden, day, seasonal=seasonal, poisson=kind == "poisson")
+        for kind in ("poisson", "negbin")
+    }
+    bic = {
+        kind: (n_mu + (kind == "negbin")) * np.log(len(y)) - 2 * fit.log_likelihood
+        for kind, fit in fits.items()
+    }
+    ranking = sorted(bic, key=bic.get)
+
+    rng = np.random.default_rng(seed)
+    chosen, pvalues = None, {}
+    for kind in ranking:
+        pvalues[kind] = censored_gof_pvalue(y, cap, day, fits[kind], seasonal, rng)
+        if pvalues[kind] >= GOF_ALPHA:
+            chosen = kind
+            break
+    if chosen is None:
+        if nonzero >= MIN_NONZERO_EMPIRICAL:
+            chosen = "empirical"
+        else:
+            chosen = ranking[0]
+            warnings.append(Notice("poor_fit"))
+    if nonzero < MIN_NONZERO_EMPIRICAL:
+        warnings.append(Notice("few_sale_days", n=nonzero))
+
+    fit = fits["negbin" if chosen == "empirical" else chosen]
+    mu, r, pools = fit.mu, fit.r, None
+    # Residuals of the completed series; days without information count as average.
+    filled = np.where(censored, tail_mean(x, mu[wd], r), x)
+    resid = np.where(useful, filled - mu[wd], 0.0)
+    denom = float(resid @ resid)
+    lag1 = float(resid[1:] @ resid[:-1] / denom) if denom > 0 else 0.0
+    if lag1 > max(0.15, 3 / np.sqrt(n)):
+        warnings.append(Notice("autocorrelation", lag=lag1))
+
+    if chosen == "empirical":
+        def pool(rows: np.ndarray, mean: float) -> np.ndarray:
+            return kaplan_meier_pool(y[rows], hidden[rows], mean, r)
+
+        if seasonal:
+            pools = [pool(day == d, mu[d]) for d in range(7)]
+        else:
+            pools = [pool(np.ones(len(y), dtype=bool), mu[0])] * 7
+        mu, r = np.array([p.mean() for p in pools]), np.inf
+    return DemandModel(
+        chosen, mu, r, pools, bool(seasonal),
+        diagnostics=common | {
+            "zero_share": 1 - nonzero / len(y),
             "bic": {k: float(v) for k, v in bic.items()},
             "gof_pvalue": pvalues, "lag1_autocorr": lag1,
         },

@@ -37,6 +37,16 @@ TEXTS: dict[str, tuple[str, str, str]] = {
         "A demanda está autocorrelacionada ({lag}): o risco pode estar subestimado",
         "La demanda está autocorrelacionada ({lag}): el riesgo puede estar subestimado",
     ),
+    "censored_days": (
+        "Demand was hidden by stockouts on {n} days ({share}% of the history)",
+        "A demanda quedou oculta por roturas de stock {n} días (o {share} % do histórico)",
+        "La demanda quedó oculta por roturas de stock {n} días (el {share} % del histórico)",
+    ),
+    "all_censored": (
+        "Every day with stock ended in a stockout: real demand is higher, by an unknown amount",
+        "Todos os días con stock remataron en rotura: a demanda real é maior, sen saber canto",
+        "Todos los días con stock acabaron en rotura: la demanda real es mayor, sin saber cuánto",
+    ),
     "few_lead_times": (
         "Only {n} observed lead times: extreme delays are underrepresented",
         "Só {n} prazos observados: atrasos extremos infrarrepresentados",

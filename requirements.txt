@@ -4,3 +4,9 @@ scipy>=1.10,<2
 pandas>=2.0,<3
 streamlit>=1.65,<2
 plotly>=6.0,<8
+
+# Data pipeline
+pandera[pandas]>=0.24,<1
+pydantic>=2.5,<3
+sqlalchemy>=2.0,<3
+# For PostgreSQL, also: pip install "psycopg[binary]>=3.1"

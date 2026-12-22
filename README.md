@@ -52,11 +52,31 @@ Full tables, cost assumptions and limitations:
 
 ![Holding and lost-sale cost](results/plots/total_cost.png)
 
+## Demand hidden by stockouts
+
+When the shelf is empty, sales are not demand. Reading them as demand lowers the reorder point,
+which causes more stockouts. Days that end without stock are therefore treated as right-censored
+data. On 30 synthetic histories of a store that reorders too late, where true demand is known:
+
+| Product | Censored days | Demand error, not corrected | Demand error, corrected | Reorder point error, not corrected | corrected |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Whole milk 1L | 13.7% | -11.0% | 0.0% | -5.8% | -0.1% |
+| Craft beer | 5.9% | -5.5% | -0.2% | -3.5% | 0.2% |
+| Printer toner | 13.5% | -13.4% | -0.1% | -8.6% | 0.4% |
+| Industrial filter | 8.4% | -10.4% | 0.5% | -6.4% | 0.4% |
+| Spare valve | 12.0% | -11.5% | 0.6% | -8.7% | -1.6% |
+
+![Bias by method](results/plots/censoring_bias.png)
+
+Dropping the censored days is not enough: they are the days with the highest demand. Details and
+confidence intervals: [results/censoring_report.md](results/censoring_report.md).
+
 ## Method
 
 1. **Fit demand.** A Kruskal-Wallis test detects a weekly profile. Poisson and Negative Binomial
    are fitted by maximum likelihood, ranked by BIC and checked with a parametric bootstrap
-   goodness-of-fit test. If neither passes, the observations are resampled.
+   goodness-of-fit test. If neither passes, the observations are resampled. With stockouts, each
+   step has a censored version: maximum likelihood by EM, and Kaplan-Meier for the resampling.
 2. **Model lead time.** Observed lead times are resampled. Without a history, the app uses a
    skewed distribution built from a mean and a standard deviation.
 3. **Simulate the policy.** An (s, Q) policy with daily review and lost sales, vectorized with
@@ -92,6 +112,27 @@ docker run --rm -p 8501:8501 stock-risk
 In the app, pick a sample product or upload a CSV with `date`, `product` and `sales` columns.
 "Today" is the last day with data, and no other orders are assumed to be in transit.
 
+### Data pipeline
+
+```bash
+python -m src.pipeline --data data/stockouts
+python -m src.pipeline --data data/stockouts --sales data/stockouts/sales_messy.csv
+```
+
+It validates and cleans the files, detects stockouts, stores everything and records one
+recommendation per product. Loading the same file again does not duplicate rows. The quality
+report and the discarded rows go to `results/pipeline/`.
+
+- **Files:** `sales_history.csv`, `products.csv` and `lead_times.csv`, or `--sales`, `--products`
+  and `--orders`. Column names are accepted in English, Spanish and Galician.
+- **Stock:** add a `closing_stock` column (units left at closing time, before any evening
+  delivery) or a `stockout_flag` to correct for stockouts.
+- **Orders in transit:** leave the receipt date empty and give the quantity.
+- **Database:** SQLite in `data/stock_risk.db`. For PostgreSQL, install `psycopg[binary]` and set
+  `DATABASE_URL=postgresql://user:password@host/database`.
+
+The web app does not read the database yet.
+
 ### Reproduce the analysis
 
 ```bash
@@ -99,6 +140,7 @@ pip install -r requirements-dev.txt
 python -m src.data_generator     # synthetic data
 python -m src.simulation         # recommendations in the terminal
 python -m src.backtest           # report and charts, about 4 minutes
+python -m src.censoring_experiment   # stockout experiment, about 3 minutes
 python -m pytest
 ```
 
@@ -109,13 +151,19 @@ app/streamlit_app.py     web interface
 app/charts.py            Plotly charts
 src/simulation.py        demand fitting, Monte Carlo and metrics
 src/planning.py          CSV uploads, recommendation and exports
+src/data_validation.py   data contracts, cleaning and quality report
+src/censoring.py         demand hidden by stockouts
+src/distributions.py     Poisson and Negative Binomial formulas
+src/database.py          SQLAlchemy tables, upserts and queries
+src/pipeline.py          command line pipeline
 src/backtest.py          rolling backtest
+src/censoring_experiment.py   bias caused by stockouts
 src/reporting.py         backtest report and charts
 src/data_generator.py    synthetic data for five products
 src/i18n.py              texts in English, Galician and Spanish
 src/formatting.py        number formats
 tests/                   pytest suite
-data/                    synthetic input data
+data/                    synthetic input data (stockouts/: a store that runs out of stock)
 results/                 backtest report, charts and CSV files
 ```
 
@@ -123,7 +171,8 @@ results/                 backtest report, charts and CSV files
 
 - **The data is synthetic** and stable: no trend, promotions or yearly seasonality. Results on
   real data may be worse for both methods.
-- **Sales are not demand.** If the history contains stockouts, true demand is underestimated.
+- **Sales are not demand.** Stockouts are corrected only if the history includes stock. The web
+  app does not use that column yet, and substitution between products is not modelled.
 - **Unseen delays:** resampling lead times cannot produce a delay longer than the worst observed.
 - **Lot size:** the economic order quantity ignores warehouse capacity and minimum orders.
 - **Part of the advantage is not about distributions:** it comes from accounting for the gap

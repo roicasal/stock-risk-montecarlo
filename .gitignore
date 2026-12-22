@@ -11,6 +11,13 @@ dist/
 htmlcov/
 .ipynb_checkpoints/
 
+# Local database and pipeline output
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+results/pipeline/
+
 # Docker
 docker-compose.override.yml
 *.tar
