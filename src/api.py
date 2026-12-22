@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import logging
 import threading
+from datetime import date
 from functools import lru_cache
 from typing import Annotated, Literal
 
+import httpx
 import numpy as np
 import pandas as pd
 from fastapi import Depends, FastAPI, File, HTTPException, Path, Query, Request, UploadFile
@@ -25,15 +27,20 @@ from sqlalchemy.exc import DataError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.data_validation import DataQualityReport, DataValidationError
-from src.database import get_engine
+from src.database import ShopSettings, get_engine, get_settings
 from src.drift import DriftReport, detect_drift
 from src.optimizer import (
     DEFAULT_MARKUP, build_item, compare_policies, find_excess_stock, optimize_portfolio,
 )
 from src.pipeline import ingest
 from src.portfolio import StoreProduct, load_products
-from src.shopify_auth import check_configuration, get_current_shop, get_session, router
+from src.shopify_auth import (
+    ShopifyConnectionError, ShopifyUnavailableError, check_configuration, get_current_shop,
+    get_http_client, get_session, router as auth_router,
+)
 from src.shopify_security import ConfigurationError
+from src.shopify_sync import DEFAULT_HISTORY_DAYS, ShopifyAPIError, sync_shop
+from src.shopify_webhooks import router as webhook_router
 from src.simulation import DemandModel, fit_demand, fit_lead_time, lead_time_from_moments
 
 logger = logging.getLogger(__name__)
@@ -126,8 +133,9 @@ class OptimizeRequest(BaseModel):
         60, gt=0, le=3650, description="Days of demand above which stock is idle capital")
     markup: float = Field(
         DEFAULT_MARKUP, ge=0, le=100, description="Margin over cost of products without a price")
-    default_lead_time: float = Field(
-        7, ge=1, le=365, description="Mean days, for products without received orders")
+    default_lead_time: float | None = Field(
+        None, ge=1, le=365, description="Mean days, for products without received orders; null "
+                                        "for the one in the settings of the shop (initially 7)")
     history_days: int | None = Field(
         None, ge=MIN_FIT_DAYS, le=MAX_HISTORY_DAYS,
         description="Fit only the last days, for instance after drift")
@@ -189,6 +197,32 @@ class OptimizeResponse(BaseModel):
     policies: list[PolicyLine]
     idle_stock: list[IdleStock]
     skipped: dict[str, str] = Field(description="Products left out, and why")
+    warnings: list[str]
+
+
+class SettingsBody(BaseModel):
+    """What Shopify does not know. Applies to the products without a value of their own."""
+
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    lead_time_days: float = Field(
+        7, ge=1, le=365, description="Mean days of supplier orders, without a history of them")
+    min_order_qty: int = Field(1, ge=1, le=1_000_000)
+    unit_volume: float | None = Field(
+        None, ge=0, le=1000, allow_inf_nan=False, description="Cubic metres per unit")
+
+
+class SyncResponse(BaseModel):
+    """Outcome of a synchronization with Shopify."""
+
+    new_products: int
+    updated_products: int
+    new_days: int = Field(description="Product-days added to the sales history")
+    orders: int = Field(description="Valid orders read")
+    history_since: date
+    seconds: float
+    data_quality_score: float | None = Field(description="Worst of the reports; null if empty")
+    reports: list[DataQualityReport]
     warnings: list[str]
 
 
@@ -270,7 +304,8 @@ def create_app(database_url: str | None = None) -> FastAPI:
             return state["engine"]
 
     app.state.get_engine, app.state.auth_mode = engine, mode
-    app.include_router(router)
+    app.include_router(auth_router)
+    app.include_router(webhook_router)
 
     @app.exception_handler(ConfigurationError)
     def not_configured(_request: Request, error: ConfigurationError) -> JSONResponse:
@@ -283,6 +318,16 @@ def create_app(database_url: str | None = None) -> FastAPI:
         # The message may include the connection string: only its type is told.
         logger.error("Database failure: %s", type(error).__name__)
         return JSONResponse({"detail": "The database is not available"}, 503)
+
+    @app.exception_handler(ShopifyConnectionError)
+    def not_connected(_request: Request, error: ShopifyConnectionError) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, 409)
+
+    @app.exception_handler(ShopifyAPIError)
+    @app.exception_handler(ShopifyUnavailableError)
+    def shopify_failure(_request: Request, error: Exception) -> JSONResponse:
+        logger.error("Shopify failure: %s", error)
+        return JSONResponse({"detail": str(error)}, 502)
 
     @app.exception_handler(DataError)
     def invalid_value(_request: Request, _error: DataError) -> JSONResponse:
@@ -328,6 +373,55 @@ def create_app(database_url: str | None = None) -> FastAPI:
                             orders=_read(orders), min_quality=min_quality, shop_id=shop_id)
         return IngestResponse(new_rows=result.new_rows, data_quality_score=result.score,
                               reports=result.reports)
+
+    @app.post("/sync", tags=["data"], responses={
+        401: {"model": Problem}, 403: {"model": Problem},
+        409: {"model": Problem, "description": "The app must be installed again"},
+        502: {"model": Problem, "description": "Shopify failed; nothing is stored"},
+    })
+    def sync(
+        history_days: Annotated[int, Query(
+            ge=30, le=730, description="Days of orders; at most 59 without read_all_orders",
+        )] = DEFAULT_HISTORY_DAYS,
+        shop_id: int = Depends(get_current_shop),
+        db: Session = Depends(get_session),
+        client: httpx.Client = Depends(get_http_client),
+    ) -> SyncResponse:
+        """Bring products, stock and sales from Shopify. Run it at least once a day.
+
+        All or nothing, and idempotent. It answers when it finishes, which takes minutes in a
+        shop with many orders.
+        """
+        result = sync_shop(db, shop_id, client, history_days=history_days)
+        return SyncResponse(
+            **{name: getattr(result, name) for name in (
+                "new_products", "updated_products", "new_days", "orders", "history_since",
+                "reports", "warnings")},
+            seconds=round(result.seconds, 2),
+            data_quality_score=min((r.score for r in result.reports), default=None),
+        )
+
+    @app.get("/settings", tags=["data"], responses={
+        401: {"model": Problem}, 403: {"model": Problem},
+    })
+    def read_settings(
+        shop_id: int = Depends(get_current_shop), db: Session = Depends(get_session)
+    ) -> SettingsBody:
+        """Values assumed for what Shopify does not know."""
+        settings = get_settings(db, shop_id)
+        return SettingsBody() if settings is None else SettingsBody.model_validate(settings)
+
+    @app.put("/settings", tags=["data"], responses={
+        401: {"model": Problem}, 403: {"model": Problem},
+    })
+    def write_settings(
+        settings: SettingsBody, shop_id: int = Depends(get_current_shop),
+        db: Session = Depends(get_session),
+    ) -> SettingsBody:
+        """Replace those values. They apply from the next forecast or plan."""
+        with db.begin():
+            db.merge(ShopSettings(shop_id=shop_id, **settings.model_dump()))
+        return settings
 
     @app.get("/products/{sku}/forecast", tags=["analysis"], responses={
         401: {"model": Problem}, 403: {"model": Problem},
@@ -396,6 +490,8 @@ def create_app(database_url: str | None = None) -> FastAPI:
         and lists idle capital. Nothing is stored.
         """
         products, skipped = load_products(db, shop_id=shop_id)
+        settings = get_settings(db, shop_id)
+        lead_days = request.default_lead_time or (settings.lead_time_days if settings else 7)
         items, warnings = [], []
         for pid, product in products.items():
             sales, available = _recent(product, request.history_days)
@@ -405,10 +501,9 @@ def create_app(database_url: str | None = None) -> FastAPI:
             if product.lead_times:
                 lead = fit_lead_time(product.lead_times)
             else:
-                mean = request.default_lead_time
-                lead = lead_time_from_moments(mean, 0.3 * mean)
-                warnings.append(f"{pid}: no received orders, a lead time of {mean:g} days is "
-                                "assumed")
+                lead = lead_time_from_moments(lead_days, 0.3 * lead_days)
+                warnings.append(f"{pid}: no received orders, a lead time of {lead_days:g} days "
+                                "is assumed")
             items.append(build_item(
                 product.product, cached_fit(sales, available=available), lead,
                 today_weekday=product.today.dayofweek, pending=product.pending,

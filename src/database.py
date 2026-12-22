@@ -21,7 +21,8 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import (
     JSON, CheckConstraint, Connection, Date, DateTime, Engine, ForeignKey, ForeignKeyConstraint,
-    Index, String, Text, and_, case, create_engine, event, func, inspect, or_, select, text,
+    Index, String, Text, and_, case, create_engine, delete, event, func, inspect, or_, select,
+    text, update,
 )
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import make_url
@@ -53,11 +54,21 @@ class Shop(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     shop_domain: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     encrypted_access_token: Mapped[str | None] = mapped_column(Text)  # null once uninstalled
+    encrypted_refresh_token: Mapped[str | None] = mapped_column(Text)
+    access_token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    refresh_token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     scopes: Mapped[str | None] = mapped_column(String(1024))  # separated by commas
     plan: Mapped[str] = mapped_column(String(32), default="free_trial")
     is_active: Mapped[bool] = mapped_column(default=True)
-    installed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    installed_at: Mapped[datetime] = mapped_column(  # last time the merchant authorized it
+        DateTime(timezone=True), default=_now
+    )
     uninstalled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+TOKEN_COLUMNS = (
+    "encrypted_refresh_token", "access_token_expires_at", "refresh_token_expires_at",
+)
 
 
 @event.listens_for(Shop.__table__, "after_create")
@@ -177,6 +188,64 @@ class RecommendationRun(Base):
     warnings: Mapped[list] = mapped_column(JSON)
 
 
+class ShopSettings(Base):
+    """What Shopify does not know, for the products of a shop without a value of their own."""
+
+    __tablename__ = "shop_settings"
+    __table_args__ = (
+        CheckConstraint("lead_time_days >= 1", name="ck_shop_settings_lead_time"),
+        CheckConstraint("min_order_qty >= 1", name="ck_shop_settings_min_order_qty"),
+        CheckConstraint("unit_volume >= 0", name="ck_shop_settings_unit_volume"),
+    )
+
+    shop_id: Mapped[int] = _shop_key()
+    lead_time_days: Mapped[float] = mapped_column(default=7.0)  # without received orders
+    min_order_qty: Mapped[int] = mapped_column(default=1)
+    unit_volume: Mapped[float | None]  # cubic metres
+
+
+class ShopifyVariant(Base):
+    """Which product each Shopify variant is. It never changes, even if the SKU does."""
+
+    __tablename__ = "shopify_variants"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["shop_id", "product_id"], ["products.shop_id", "products.product_id"],
+            ondelete="CASCADE",
+        ),
+    )
+
+    shop_id: Mapped[int] = _shop_key()
+    variant_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    product_id: Mapped[str] = mapped_column(String(64))
+    is_active: Mapped[bool] = mapped_column(default=True)  # still for sale
+
+
+class ShopifyOrderLine(Base):
+    """Units of one product in one order: what daily sales are added up from.
+
+    Adding up from here, instead of adding to the total of the day, is what makes it safe to
+    receive the same order twice. Nothing about the customer is stored.
+    """
+
+    __tablename__ = "shopify_order_lines"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["shop_id", "product_id"], ["products.shop_id", "products.product_id"],
+            ondelete="CASCADE",
+        ),
+        Index("ix_shopify_order_lines_day", "shop_id", "day"),
+    )
+
+    shop_id: Mapped[int] = _shop_key()
+    order_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    product_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    day: Mapped[date] = mapped_column(Date)  # in the time zone of the shop
+    units: Mapped[int]
+    units_returned: Mapped[int]
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 # --------------------------------------------------------------------------
 # Connection
 # --------------------------------------------------------------------------
@@ -249,11 +318,15 @@ def _prepare_schema(engine: Engine) -> None:
             connection.execute(text("SELECT pg_advisory_xact_lock(727274)"))
         migrate_to_shops(connection)
         Base.metadata.create_all(connection)
-        present = {c["name"] for c in inspect(connection).get_columns(Product.__tablename__)}
-        for name in OPTIONAL_PRODUCT_COLUMNS:
-            if name not in present:
-                kind = Product.__table__.columns[name].type.compile(engine.dialect)
-                connection.execute(text(f"ALTER TABLE products ADD COLUMN {name} {kind}"))
+        for table, added in ((Product, OPTIONAL_PRODUCT_COLUMNS), (Shop, TOKEN_COLUMNS)):
+            columns = table.__table__.columns
+            present = {c["name"] for c in inspect(connection).get_columns(table.__tablename__)}
+            for name in added:
+                if name not in present:
+                    kind = columns[name].type.compile(engine.dialect)
+                    connection.execute(
+                        text(f"ALTER TABLE {table.__tablename__} ADD COLUMN {name} {kind}")
+                    )
 
 
 def get_engine(url: str | None = None) -> Engine:
@@ -292,12 +365,16 @@ def default_shop(session: Session) -> Shop:
     return shop
 
 
-def _resolve(session: Session, shop_id: int | None) -> int:
+def resolve_shop(session: Session, shop_id: int | None) -> int:
+    """The given shop, or the default one."""
     return default_shop(session).id if shop_id is None else shop_id
 
 
 def save_installation(
-    session: Session, shop_domain: str, encrypted_access_token: str, scopes: str | None
+    session: Session, shop_domain: str, encrypted_access_token: str, scopes: str | None,
+    *, encrypted_refresh_token: str | None = None,
+    access_token_expires_at: datetime | None = None,
+    refresh_token_expires_at: datetime | None = None,
 ) -> int:
     """Record that a shop installed the app, for the first time or again; return its id.
 
@@ -305,7 +382,9 @@ def save_installation(
     """
     statement = _insert(session, Shop).values(
         shop_domain=shop_domain, encrypted_access_token=encrypted_access_token, scopes=scopes,
-        is_active=True, installed_at=_now(),
+        is_active=True, installed_at=_now(), encrypted_refresh_token=encrypted_refresh_token,
+        access_token_expires_at=access_token_expires_at,
+        refresh_token_expires_at=refresh_token_expires_at,
     )
     new = statement.excluded
     session.execute(statement.on_conflict_do_update(
@@ -314,11 +393,48 @@ def save_installation(
             "encrypted_access_token": new.encrypted_access_token,
             "scopes": new.scopes,
             "is_active": True,
-            "installed_at": case((Shop.is_active, Shop.installed_at), else_=new.installed_at),
+            "installed_at": new.installed_at,
             "uninstalled_at": None,
+            **{name: new[name] for name in TOKEN_COLUMNS},
         },
     ))
     return session.scalar(select(Shop.id).where(Shop.shop_domain == shop_domain))
+
+
+def lock_shop(session: Session, shop_id: int) -> Shop | None:
+    """The shop, read again and locked until the transaction ends.
+
+    One writer at a time per shop. SQLite only allows one writer anyway.
+    """
+    return session.scalar(
+        select(Shop).where(Shop.id == shop_id).with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def clear_tokens(session: Session, shop_id: int) -> None:
+    """Forget the tokens of a shop."""
+    session.execute(update(Shop).where(Shop.id == shop_id).values(
+        encrypted_access_token=None, **dict.fromkeys(TOKEN_COLUMNS)
+    ))
+
+
+def mark_uninstalled(session: Session, shop_id: int, when: datetime) -> None:
+    """The shop removed the app: its tokens are deleted and its data kept."""
+    clear_tokens(session, shop_id)
+    session.execute(
+        update(Shop).where(Shop.id == shop_id).values(is_active=False, uninstalled_at=when)
+    )
+
+
+def delete_shop(session: Session, shop_id: int) -> None:
+    """Delete a shop and, in cascade, every row it has in any table."""
+    session.execute(delete(Shop).where(Shop.id == shop_id))
+
+
+def get_settings(session: Session, shop_id: int) -> ShopSettings | None:
+    """What the merchant chose, if anything."""
+    return session.get(ShopSettings, shop_id)
 
 
 # --------------------------------------------------------------------------
@@ -349,6 +465,20 @@ def _insert(session: Session, table: type[Base]):
     return dialects[name](table)
 
 
+def insert_rows(
+    session: Session, table: type[Base], rows: list[dict], keys: list | None = None, update=None
+) -> None:
+    """Insert rows. If ``keys`` exist already, set what ``update(new values)`` returns."""
+    if not rows:
+        return
+    statement = _insert(session, table)
+    if keys is not None:
+        statement = statement.on_conflict_do_update(
+            index_elements=keys, set_=update(statement.excluded)
+        )
+    session.execute(statement, rows)
+
+
 def _count(session: Session, table: type[Base], shop_id: int) -> int:
     return session.scalar(
         select(func.count()).select_from(table).where(table.shop_id == shop_id)
@@ -362,7 +492,7 @@ def upsert_products(
 
     A file without the optional columns does not erase the values already known.
     """
-    shop_id = _resolve(session, shop_id)
+    shop_id = resolve_shop(session, shop_id)
     products = products.assign(shop_id=shop_id)
     columns = [c.name for c in Product.__table__.columns]
     statement = _insert(session, Product)
@@ -386,7 +516,7 @@ def upsert_sales(session: Session, sales: pd.DataFrame, shop_id: int | None = No
     A day filled with 0 never replaces a recorded one, and a file without stock does not
     erase the stock (nor the stockout) already known for the same sales.
     """
-    shop_id = _resolve(session, shop_id)
+    shop_id = resolve_shop(session, shop_id)
     sales = sales.assign(is_censored=detect_censored(sales), shop_id=shop_id)
     columns = [c.name for c in DailySale.__table__.columns]
     statement = _insert(session, DailySale)
@@ -416,7 +546,7 @@ def upsert_orders(session: Session, orders: pd.DataFrame, shop_id: int | None = 
 
     An order already received is not reopened by an older file.
     """
-    shop_id = _resolve(session, shop_id)
+    shop_id = resolve_shop(session, shop_id)
     orders = orders.assign(shop_id=shop_id)
     columns = [c.name for c in PurchaseOrder.__table__.columns]
     statement = _insert(session, PurchaseOrder)
@@ -461,9 +591,18 @@ class ProductHistory:
 def list_products(session: Session, shop_id: int | None = None) -> list[Product]:
     """All products of the shop, by identifier."""
     return list(session.scalars(
-        select(Product).where(Product.shop_id == _resolve(session, shop_id))
+        select(Product).where(Product.shop_id == resolve_shop(session, shop_id))
         .order_by(Product.product_id)
     ))
+
+
+def inactive_products(session: Session, shop_id: int) -> set[str]:
+    """Products that came from Shopify and are no longer for sale there."""
+    rows = session.execute(
+        select(ShopifyVariant.product_id, func.max(case((ShopifyVariant.is_active, 1), else_=0)))
+        .where(ShopifyVariant.shop_id == shop_id).group_by(ShopifyVariant.product_id)
+    )
+    return {product_id for product_id, active in rows if not active}
 
 
 def load_history(
@@ -474,7 +613,7 @@ def load_history(
     Unknown days are skipped, not turned into 0 sales. Same-day deliveries count as 1 day,
     the minimum of the engine.
     """
-    shop_id = _resolve(session, shop_id)
+    shop_id = resolve_shop(session, shop_id)
     product = session.get(Product, (shop_id, product_id))
     if product is None:
         raise KeyError(f"Unknown product: {product_id}")
@@ -520,7 +659,7 @@ def latest_recommendations(
     """Most recent run of each product of the shop."""
     newest = (
         select(func.max(RecommendationRun.id))
-        .where(RecommendationRun.shop_id == _resolve(session, shop_id))
+        .where(RecommendationRun.shop_id == resolve_shop(session, shop_id))
         .group_by(RecommendationRun.product_id)
     )
     return list(session.scalars(

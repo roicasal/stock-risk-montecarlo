@@ -18,7 +18,10 @@ from sqlalchemy.orm import Session
 
 from src.censoring import available_units, detect_censored
 from src.data_validation import DataValidationError, clean_sales
-from src.database import OPTIONAL_PRODUCT_COLUMNS, list_products, load_history
+from src.database import (
+    OPTIONAL_PRODUCT_COLUMNS, get_settings, inactive_products, list_products, load_history,
+    resolve_shop,
+)
 from src.i18n import Translator
 from src.optimizer import (
     PlanItem, PurchasePlan, build_item, compare_policies, find_excess_stock, optimize_portfolio,
@@ -98,9 +101,14 @@ def load_products(
     session: Session, only: set[str] | None = None, shop_id: int | None = None
 ) -> tuple[dict[str, StoreProduct], dict[str, str]]:
     """``store_products`` for one shop of the database. Also says why others are left out."""
+    shop_id = resolve_shop(session, shop_id)
     histories, skipped = {}, {}
+    inactive = inactive_products(session, shop_id) if only is None else set()
     for product in list_products(session, shop_id):
         if only is not None and product.product_id not in only:
+            continue
+        if product.product_id in inactive:
+            skipped[product.product_id] = f"{product.product_id}: no longer for sale in Shopify"
             continue
         try:
             histories[product.product_id] = load_history(
@@ -111,9 +119,18 @@ def load_products(
     today = max((h.data_until for h in histories.values()), default=None)
     columns = ["product_id", "name", "unit_cost", "order_cost", "holding_rate", "current_stock",
                *OPTIONAL_PRODUCT_COLUMNS]
+    settings = get_settings(session, shop_id)
+    defaults = {} if settings is None else {
+        "min_order_qty": settings.min_order_qty, "unit_volume": settings.unit_volume,
+    }
+
+    def value(product, column):
+        own = getattr(product, column)
+        return defaults.get(column) if own is None else own
+
     return {
         pid: StoreProduct(
-            product={c: getattr(h.product, c) for c in columns}, sales=h.sales,
+            product={c: value(h.product, c) for c in columns}, sales=h.sales,
             available=h.available, n_censored=int(h.is_censored.sum()),
             lead_times=tuple(int(days) for days in h.lead_times),
             pending=tuple((max(0, (today.date() - day).days), units) for day, units in h.pending),

@@ -1,6 +1,6 @@
 """OAuth flow and authentication of the API. Shopify is replaced by an ``httpx`` transport."""
 
-import json
+from datetime import timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -17,7 +17,9 @@ from tests.test_shopify_security import KEY, SECRET, signed, token
 from tests.test_shops import files, url  # noqa: F401  (fixture)
 
 SHOP = "a.myshopify.com"
-ACCESS_TOKEN = "shpat_secret_value"
+ACCESS_TOKEN, REFRESH_TOKEN = "shpat_secret_value", "shprt_secret_value"
+TOKENS = {"access_token": ACCESS_TOKEN, "refresh_token": REFRESH_TOKEN, "expires_in": 3600,
+          "refresh_token_expires_in": 7776000}
 
 
 class FakeShopify:
@@ -26,7 +28,7 @@ class FakeShopify:
     def __init__(self):
         self.requests = []
         self.answer = httpx.Response(
-            200, json={"access_token": ACCESS_TOKEN, "scope": "write_products,read_orders"})
+            200, json=TOKENS | {"scope": "write_products,read_orders"})
 
     def __call__(self, request):
         self.requests.append(request)
@@ -118,12 +120,15 @@ def test_complete_installation(client, shopify, url):  # noqa: F811
     assert ACCESS_TOKEN not in str(response.headers)
     request, = shopify.requests
     assert str(request.url) == f"https://{SHOP}/admin/oauth/access_token"
-    assert json.loads(request.content) == {
-        "client_id": KEY, "client_secret": SECRET, "code": "the-code"}
+    assert dict(httpx.QueryParams(request.content.decode())) == {
+        "client_id": KEY, "client_secret": SECRET, "code": "the-code", "expiring": "1"}
     shop = stored(url)
     assert shop.is_active and shop.scopes == "write_products,read_orders"
     assert ACCESS_TOKEN not in shop.encrypted_access_token
     assert decrypt_token(shop.encrypted_access_token) == ACCESS_TOKEN
+    assert decrypt_token(shop.encrypted_refresh_token) == REFRESH_TOKEN
+    left = shop.refresh_token_expires_at - shop.access_token_expires_at
+    assert left == timedelta(seconds=7776000 - 3600)
 
 
 def test_state_cannot_be_used_twice(client, shopify):
@@ -154,9 +159,11 @@ def test_invalid_callbacks_never_reach_shopify(client, shopify, url, case):  # n
 
 @pytest.mark.parametrize("answer", [
     httpx.Response(400, json={"error": "invalid_request"}), httpx.Response(200, text="<html>"),
-    httpx.Response(200, json={"scope": "read_orders"}), httpx.Response(200, json=["x"]),
+    httpx.Response(200, json={"scope": "read_orders"}),
+    httpx.Response(200, json={"access_token": "permanent", "scope": "read_orders"}),
+    httpx.Response(200, json=["x"]),
     httpx.Response(302, headers={"location": "https://evil.com"}), httpx.ConnectTimeout("slow"),
-], ids=["refused", "not json", "no token", "a list", "redirect", "timeout"])
+], ids=["refused", "not json", "no token", "no refresh token", "a list", "redirect", "timeout"])
 def test_failed_exchange_stores_nothing(client, shopify, url, answer):  # noqa: F811
     shopify.answer = answer
     response = finish(client, begin(client))
@@ -165,7 +172,7 @@ def test_failed_exchange_stores_nothing(client, shopify, url, answer):  # noqa: 
 
 
 def test_missing_permissions_are_refused(client, shopify, url):  # noqa: F811
-    shopify.answer = httpx.Response(200, json={"access_token": "x", "scope": "read_products"})
+    shopify.answer = httpx.Response(200, json=TOKENS | {"scope": "read_products"})
     response = finish(client, begin(client))
     assert response.status_code == 403 and "read_orders" in response.text
     assert stored(url) is None

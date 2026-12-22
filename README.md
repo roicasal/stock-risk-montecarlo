@@ -212,8 +212,8 @@ password or the ports, copy `.env.example` to `.env` before the first start.
 
 ### Several shops and Shopify
 
-Work in progress: the database and the API are ready for several shops, but nothing is read from
-Shopify yet.
+Work in progress: the API can be installed in a shop and read its data, but it has no screens
+inside Shopify, and it has only been tried against a simulated Shopify.
 
 - **Isolation:** every key starts with `shop_id` and every query filters by it. A database made
   before shops existed is upgraded on the first connection, and its rows go to a default shop.
@@ -222,6 +222,16 @@ Shopify yet.
 - **`AUTH_MODE=shopify`:** each request needs a Shopify session token and only reaches the data of
   its shop. Shops install the app at `/auth/install?shop=my-store.myshopify.com`, and their access
   tokens are stored encrypted. The variables are in `.env.example`.
+- **Tokens:** they last one hour and are renewed when needed. A shop that is not used for 90 days
+  has to install the app again.
+- **`POST /sync`:** brings products, stock and orders. Run it at least once a day, because Shopify
+  does not keep past stock: a stockout is only recorded if a sync sees it.
+- **History:** without the `read_all_orders` permission, Shopify shows only the last 60 days. The
+  rest is left as unknown, not as 0 sales.
+- **`PUT /settings`:** lead time, minimum order and volume for products without their own. Values of
+  a single product can be loaded with `/ingest`.
+- **Webhooks:** uninstallation, new orders and the three mandatory privacy topics. See
+  `shopify.app.example.toml`. No customer data is stored.
 
 ### Without Docker
 
@@ -303,6 +313,8 @@ src/drift.py             drift checks on demand and lead times
 src/api.py               REST API
 src/shopify_auth.py      Shopify OAuth and the shop of each request
 src/shopify_security.py  token encryption, HMAC and session tokens
+src/shopify_sync.py      products and orders from the GraphQL Admin API
+src/shopify_webhooks.py  uninstallation, new orders and privacy
 src/backtest.py          rolling backtest
 src/censoring_experiment.py   bias caused by stockouts
 src/drift_experiment.py  false alarms and power of the drift checks

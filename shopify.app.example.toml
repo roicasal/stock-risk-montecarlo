@@ -1,0 +1,36 @@
+# Copy to shopify.app.toml, fill it in and run: shopify app deploy
+# Subscribes the app to the webhooks of src/shopify_webhooks.py.
+client_id = "<SHOPIFY_API_KEY>"
+name = "Stock risk"
+application_url = "https://app.example.com"
+embedded = true
+
+[access_scopes]
+scopes = "read_products,read_inventory,read_orders"
+use_legacy_install_flow = true  # the app asks for them at /auth/install
+
+[auth]
+redirect_urls = ["https://app.example.com/auth/callback"]
+
+[webhooks]
+api_version = "2026-10"
+
+[[webhooks.subscriptions]]
+topics = ["app/uninstalled"]
+uri = "/webhooks/app/uninstalled"
+
+[[webhooks.subscriptions]]
+topics = ["orders/create"]
+uri = "/webhooks/orders/create"
+
+[[webhooks.subscriptions]]
+compliance_topics = ["customers/data_request"]
+uri = "/webhooks/customers/data_request"
+
+[[webhooks.subscriptions]]
+compliance_topics = ["customers/redact"]
+uri = "/webhooks/customers/redact"
+
+[[webhooks.subscriptions]]
+compliance_topics = ["shop/redact"]
+uri = "/webhooks/shop/redact"

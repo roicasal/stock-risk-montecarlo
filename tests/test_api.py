@@ -85,7 +85,9 @@ def test_documentation(client):
     assert client.get("/docs").status_code == 200
     assert set(client.get("/openapi.json").json()["paths"]) == {
         "/health", "/ingest", "/products/{sku}/forecast", "/optimize", "/auth/install",
-        "/auth/callback"}
+        "/auth/callback", "/sync", "/settings", "/webhooks/app/uninstalled",
+        "/webhooks/orders/create", "/webhooks/customers/data_request",
+        "/webhooks/customers/redact", "/webhooks/shop/redact"}
 
 
 # --- ingest ---------------------------------------------------------------------
