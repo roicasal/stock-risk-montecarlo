@@ -14,9 +14,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sqlalchemy.orm import Session
 
 from src.censoring import available_units, detect_censored
 from src.data_validation import DataValidationError, clean_sales
+from src.database import OPTIONAL_PRODUCT_COLUMNS, list_products, load_history
 from src.i18n import Translator
 from src.optimizer import (
     PlanItem, PurchasePlan, build_item, compare_policies, find_excess_stock, optimize_portfolio,
@@ -90,6 +92,33 @@ def store_products(data: CleanData) -> dict[str, StoreProduct]:
             today=today,
         )
     return result
+
+
+def load_products(
+    session: Session, only: set[str] | None = None
+) -> tuple[dict[str, StoreProduct], dict[str, str]]:
+    """The same as ``store_products``, from the database. Also says why others are left out."""
+    histories, skipped = {}, {}
+    for product in list_products(session):
+        if only is not None and product.product_id not in only:
+            continue
+        try:
+            histories[product.product_id] = load_history(session, product.product_id)
+        except ValueError as error:  # no sales
+            skipped[product.product_id] = str(error)
+    today = max((h.data_until for h in histories.values()), default=None)
+    columns = ["product_id", "name", "unit_cost", "order_cost", "holding_rate", "current_stock",
+               *OPTIONAL_PRODUCT_COLUMNS]
+    return {
+        pid: StoreProduct(
+            product={c: getattr(h.product, c) for c in columns}, sales=h.sales,
+            available=h.available, n_censored=int(h.is_censored.sum()),
+            lead_times=tuple(int(days) for days in h.lead_times),
+            pending=tuple((max(0, (today.date() - day).days), units) for day, units in h.pending),
+            today=today,
+        )
+        for pid, h in histories.items()
+    }, skipped
 
 
 def analyze_store(

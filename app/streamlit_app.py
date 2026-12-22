@@ -4,6 +4,7 @@ Usage, from any folder:  streamlit run app/streamlit_app.py
 """
 
 import hashlib
+import os
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -14,14 +15,17 @@ if str(ROOT) not in sys.path:
 
 import pandas as pd
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app import portfolio_view
 from app.charts import lead_time_demand, stock_fan
+from src.database import get_engine
 from src.i18n import LANGUAGES, Translator
 from src.planning import (
     UploadError, build_recommendation, file_stem, headline, project_stock, to_csv, to_html,
 )
-from src.portfolio import read_upload, store_products
+from src.portfolio import load_products, read_upload, store_products
 from src.simulation import GOF_ALPHA, fit_demand, fit_lead_time, lead_time_from_moments
 
 DATA = ROOT / "data"
@@ -48,6 +52,24 @@ def load_store(sales: bytes, products: bytes | None, orders: bytes | None):
     )
     code = hashlib.sha256(b"|".join(part or b"" for part in (sales, products, orders)))
     return store_products(data), data.reports, data.score, discarded, code.hexdigest()[:12]
+
+
+@st.cache_resource(show_spinner=False)
+def database(url: str):
+    return get_engine(url)
+
+
+@st.cache_data(ttl=30, max_entries=2, show_spinner=False)  # new loads show within 30 seconds
+def load_database(url: str):
+    """The products stored in the database, and a code that changes with their data."""
+    with Session(database(url)) as session:
+        store, _ = load_products(session)
+    code = hashlib.sha256()
+    for product in store.values():
+        code.update(repr((product.product, product.lead_times, product.pending)).encode())
+        for series in (product.sales, product.available):
+            code.update(pd.util.hash_pandas_object(series).to_numpy().tobytes())
+    return store, code.hexdigest()[:12]
 
 
 @st.cache_data(max_entries=50, show_spinner=False)
@@ -118,9 +140,11 @@ with st.sidebar:
 st.title(t("app.title"))
 st.caption(t("app.tagline"))
 
+db_url = os.environ.get("DATABASE_URL")  # set by docker-compose.yml
 source = st.segmented_control(
-    t("app.source"), ["example", "stockouts", "upload"], default="example", required=True,
-    key="source", format_func=lambda option: t(f"app.source.{option}"),
+    t("app.source"), ["example", "stockouts", "upload", *(["database"] if db_url else [])],
+    default="example", required=True, key="source",
+    format_func=lambda option: t(f"app.source.{option}"),
 )
 if source == "upload":
     left, right = st.columns([3, 2], gap="large")
@@ -157,18 +181,27 @@ if source == "upload":
         st.info(t("app.upload.prompt"), icon=":material/upload_file:")
         st.stop()
     files = [f.getvalue() if f else None for f in (file, products_file, orders_file)]
-else:
+elif source != "database":
     files = [(DATA / name).read_bytes() for name in SAMPLES[source]]
 try:
     with st.spinner(t("app.reading")):
-        store, reports, score, discarded, data_code = load_store(*files)
+        if source == "database":
+            store, data_code = load_database(db_url)
+        else:
+            store, reports, score, discarded, data_code = load_store(*files)
 except UploadError as error:
     st.error(t.notice(error.notice), icon=":material/error:")
     st.stop()
-if source != "example":
+except (SQLAlchemyError, ModuleNotFoundError):
+    st.error(t("app.db.error"), icon=":material/error:")
+    st.stop()
+if not store:
+    st.info(t("app.db.empty"), icon=":material/database:")
+    st.stop()
+if source in ("stockouts", "upload"):
     show_quality(reports, score, discarded)
 names = {
-    pid: p.product["name"] if source == "upload" else t(f"example.{pid}")
+    pid: p.product["name"] if source in ("upload", "database") else t(f"example.{pid}")
     for pid, p in store.items()
 }
 
@@ -180,16 +213,21 @@ if view == "portfolio":
     portfolio_view.render(store, names, data_code, t)
     st.stop()
 
-if source == "upload":
-    pid = st.selectbox(t("app.product"), list(store), format_func=names.get,
-                       key="uploaded_product", persist_state="session")
+if source in ("upload", "database"):
+    pid = st.selectbox(
+        t("app.product"), list(store), format_func=names.get, persist_state="session",
+        key="uploaded_product" if source == "upload" else "stored_product",
+    )
 else:
     pid = st.pills(t("app.product"), list(store), default=next(iter(store)), required=True,
                    format_func=names.get, key="example", persist_state="session")
 name, selected = names[pid], store[pid]
 sales, available, history = selected.sales, selected.available, list(selected.lead_times)
 defaults = selected.product
-scope = {"example": pid, "stockouts": f"stockouts-{pid}", "upload": f"csv-{pid}"}[source]
+scope = {
+    "example": pid, "stockouts": f"stockouts-{pid}", "upload": f"csv-{pid}",
+    "database": f"db-{pid}",
+}[source]
 price = defaults["unit_price"]
 has_price = pd.notna(price) and price >= defaults["unit_cost"]
 

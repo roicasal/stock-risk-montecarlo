@@ -3,9 +3,13 @@
 **How much should I order today, and how likely am I to run out before it arrives?**
 
 This project answers both with 10,000 Monte Carlo paths of uncertain demand *and* uncertain
-supplier lead time, without assuming that either is normal. It includes a statistical engine,
-a leakage-free backtest against the textbook formula, and a web app in English, Galician and
-Spanish.
+supplier lead time, without assuming that either is normal. It goes from a raw CSV to a purchase
+plan: data validation, a statistical engine with a leakage-free backtest, an exact optimizer,
+drift monitoring, a REST API, and a web app in English, Galician and Spanish.
+
+```bash
+docker compose up --build    # app on localhost:8501, API on localhost:8000/docs
+```
 
 ![Achieved service level vs. target](results/plots/service_level.png)
 
@@ -20,6 +24,40 @@ breaks down in common situations:
   reorder point. The formula ignores that gap.
 
 In the backtest below, a nominal 95% service level turns out to be 87% for milk.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CSV[Sales, products and<br/>supplier orders CSV] --> V[Validate and clean<br/>quality report]
+    V --> DB[(PostgreSQL<br/>or SQLite)]
+    DB --> C[Correct demand<br/>hidden by stockouts]
+    C --> F[Fit demand<br/>and lead time]
+    F --> S[Monte Carlo<br/>simulation]
+    S --> R[Reorder point<br/>per product]
+    S --> O[MILP optimizer<br/>budget and space]
+    F --> D[Drift detection]
+    D -. fit again .-> F
+    R --> APP[Streamlit app]
+    O --> APP
+    O --> API[FastAPI]
+    D --> API
+    F --> API
+```
+
+| Part | What it does | Code |
+| --- | --- | --- |
+| Engine | Fits demand and lead time, simulates an (s, Q) policy | `simulation.py` |
+| Backtest | Rolling comparison with the z·σ formula, without leakage | `backtest.py` |
+| Web app | Single product and whole store, in three languages | `app/` |
+| Data | Validation, censored demand, idempotent loads | `data_validation.py`, `censoring.py`, `database.py` |
+| Optimizer | One purchase plan for all products, idle capital | `optimizer.py` |
+| Monitoring | Tells when a fitted model is out of date | `drift.py` |
+| API | Load, forecast and optimize over HTTP | `api.py` |
+
+`docker compose` runs three services: `db` (PostgreSQL 16 with a persistent volume), `api` and
+`app`. The app calls the engine directly. With the option *Store database*, it reads what was
+loaded through the API.
 
 ## Results
 
@@ -97,6 +135,31 @@ units avoids exactly the first *q* lost ones. One simulation per product prices 
 and choosing one per product is a knapsack that a mixed-integer solver (`scipy.optimize.milp`)
 solves to optimality.
 
+## Knowing when the model is out of date
+
+`src/drift.py` compares the last 8 weeks and the last 8 supplier orders with everything before.
+Each recent day is turned into its percentile under the reference model. If nothing changed,
+percentiles are uniform, whatever the weekday, and days cut by a stockout are allowed for. A
+Kolmogorov-Smirnov test on raw sales would mistake those for drift.
+
+Five checks (demand level, shape, days above the upper 95% limit, lead time level and overdue
+orders) give one status per product: `ok`, `warning` or `retrain_needed`, with the reason. PSI is
+reported but does not decide, because it is noisy with 8 weeks of data.
+
+Share of 60 synthetic histories with any alert and, in brackets, with `retrain_needed`:
+
+| Scenario | Whole milk 1L | Craft beer | Printer toner | Industrial filter | Spare valve |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| No change | 0% (0%) | 3% (0%) | 0% (0%) | 0% (0%) | 2% (0%) |
+| No change, with stockouts | 0% (0%) | 3% (0%) | 0% (0%) | 2% (0%) | 2% (0%) |
+| Demand +40% | 100% (100%) | 90% (80%) | 25% (17%) | 22% (10%) | 2% (2%) |
+| Demand -40% | 100% (100%) | 100% (100%) | 75% (45%) | 0% (0%) | 0% (0%) |
+| Lead time +60% | 78% (33%) | 87% (45%) | 90% (43%) | 72% (28%) | 88% (50%) |
+
+False alarms are rare. A 40% change in demand is always caught for milk and nearly always for
+beer, but slow movers sell too little in 8 weeks to show it: for them, `ok` means "no evidence of
+change", not "no change". Reproduced in [results/drift_report.md](results/drift_report.md).
+
 ## Method
 
 1. **Fit demand.** A Kruskal-Wallis test detects a weekly profile. Poisson and Negative Binomial
@@ -119,6 +182,36 @@ unknown lead time. The tests tamper with the future and check that forecasts do 
 
 ## Quick start
 
+### Everything with Docker Compose
+
+```bash
+docker compose up --build
+```
+
+- **App:** <http://localhost:8501>
+- **API documentation (Swagger):** <http://localhost:8000/docs>
+
+The database starts empty. Load the sample store and ask for a plan (in PowerShell, write
+`curl.exe` instead of `curl`, or use the Swagger page):
+
+```bash
+curl -F sales=@data/stockouts/sales_history.csv -F products=@data/stockouts/products.csv -F orders=@data/stockouts/lead_times.csv http://localhost:8000/ingest
+curl http://localhost:8000/products/P001/forecast
+curl -X POST "http://localhost:8000/optimize" -H "Content-Type: application/json" -d '{"max_budget": 1000, "max_volume": 2.8}'
+```
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /health` | Service and database state; 503 if the database is down |
+| `POST /ingest` | Validates and loads one to three CSV files. All or nothing, and idempotent |
+| `GET /products/{sku}/forecast` | Model, observed and corrected demand, daily forecast, drift |
+| `POST /optimize` | Exact purchase plan within `max_budget` and `max_volume`, idle capital |
+
+`docker compose down` stops everything and keeps the data; adding `-v` deletes it. To change the
+password or the ports, copy `.env.example` to `.env` before the first start.
+
+### Without Docker
+
 Requires Python 3.10 or later.
 
 ```bash
@@ -126,13 +219,7 @@ python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 streamlit run app/streamlit_app.py
-```
-
-Or with Docker, then open <http://localhost:8501>:
-
-```bash
-docker build -t stock-risk .
-docker run --rm -p 8501:8501 stock-risk
+uvicorn src.api:app              # optional, in another terminal
 ```
 
 In the app, pick a sample store or upload a CSV with `date`, `product` and `sales` columns, and
@@ -160,10 +247,10 @@ report and the discarded rows go to `results/pipeline/`.
 - **Orders in transit:** leave the receipt date empty and give the quantity.
 - **Optional product columns:** `unit_price`, `unit_volume` (m³), `min_order_qty` and
   `order_multiple` (units per box). Older files without them still work.
-- **Database:** SQLite in `data/stock_risk.db`. For PostgreSQL, install `psycopg[binary]` and set
+- **Database:** SQLite in `data/stock_risk.db`. For PostgreSQL, set
   `DATABASE_URL=postgresql://user:password@host/database`.
 
-The web app uses the same validation and cleaning, but does not read or write the database.
+The web app never writes to the database. It reads it when `DATABASE_URL` is set.
 
 ### Purchase plan from the terminal
 
@@ -180,6 +267,7 @@ python -m src.data_generator     # synthetic data
 python -m src.simulation         # recommendations in the terminal
 python -m src.backtest           # report and charts, about 4 minutes
 python -m src.censoring_experiment   # stockout experiment, about 3 minutes
+python -m src.drift_experiment   # drift detection, about 3 minutes
 python -m pytest
 ```
 
@@ -198,12 +286,16 @@ src/database.py          SQLAlchemy tables, upserts and queries
 src/pipeline.py          command line pipeline
 src/optimizer.py         purchase plan under budget and space, idle capital
 src/portfolio.py         from clean files to a purchase plan
+src/drift.py             drift checks on demand and lead times
+src/api.py               REST API
 src/backtest.py          rolling backtest
 src/censoring_experiment.py   bias caused by stockouts
+src/drift_experiment.py  false alarms and power of the drift checks
 src/reporting.py         backtest report and charts
 src/data_generator.py    synthetic data for five products
 src/i18n.py              texts in English, Galician and Spanish
 src/formatting.py        number formats
+docker-compose.yml       database, API and web app
 tests/                   pytest suite
 data/                    synthetic input data (stockouts/: a store that runs out of stock)
 results/                 backtest report, charts and CSV files
@@ -220,6 +312,10 @@ results/                 backtest report, charts and CSV files
   minimum orders. The purchase plan includes them.
 - **The purchase plan looks one order ahead.** It assumes the next chance to order comes in a
   fixed number of days (7 by default) and does not plan later budgets or shelf life.
+- **Drift is reported, not acted on.** The model is always fitted to the whole history. After a
+  change, ask the API for `history_days` to use only recent data. Checks run when requested.
+- **The API has no authentication.** Compose only opens it to the local computer. Add a gateway
+  with HTTPS and access control before exposing it.
 - **Space is counted conservatively,** as if nothing were sold before the orders arrive.
 - **Part of the advantage is not about distributions:** it comes from accounting for the gap
   between the reorder point and the stock actually left when ordering.

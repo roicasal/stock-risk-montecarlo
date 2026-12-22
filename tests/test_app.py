@@ -195,3 +195,42 @@ def test_app_modules_import_and_draw_charts():
     for limits in ({}, {"max_budget": 40}, {"max_budget": 40, "max_volume": 1}):
         plan = optimize_portfolio(items, **limits)
         assert resource_usage(plan, compare_policies(items, plan)).data
+
+
+# --- database ---------------------------------------------------------------------
+
+def test_database_source_only_with_a_database(app):
+    assert "Store database" not in app.segmented_control(key="source").options
+
+
+def test_database_source(monkeypatch, tmp_path):
+    url = f"sqlite:///{(tmp_path / 'app.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    at.segmented_control(key="source").set_value("database").run()
+    assert not at.exception and any("no sales yet" in i.value for i in at.info)
+
+    from src.database import get_engine
+    from src.pipeline import ingest
+    from sqlalchemy.orm import Session
+    import streamlit as st
+    folder = Path(APP).parents[1] / "data" / "stockouts"
+    engine = get_engine(url)
+    with Session(engine) as session, session.begin():
+        ingest(session, sales=folder / "sales_history.csv", products=folder / "products.csv",
+               orders=folder / "lead_times.csv")
+    engine.dispose()
+    st.cache_data.clear()  # instead of waiting for it to expire
+    at.run()
+    assert not at.exception and units(metric(at, "Reorder point")) > 0
+    at.segmented_control(key="view").set_value("portfolio").run()
+    assert not at.exception
+
+
+def test_unreachable_database_does_not_break_the_app(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://a:hunter2@127.0.0.1:1/none")
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    assert not at.exception
+    at.segmented_control(key="source").set_value("database").run()
+    assert not at.exception
+    assert "not available" in at.error[0].value and "hunter2" not in at.error[0].value

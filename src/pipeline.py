@@ -83,6 +83,14 @@ def _drop_unknown_products(result: CleaningResult, known: set[str]) -> None:
     result.report.finish()
 
 
+def _match_products(result: CleaningResult, known: set[str]) -> None:
+    """Use the identifiers of the master, whatever their case, and drop unknown products."""
+    by_case = {pid.casefold(): pid for pid in known}
+    ids = result.data["product_id"]
+    result.data["product_id"] = ids.str.casefold().map(by_case).fillna(ids)
+    _drop_unknown_products(result, known)
+
+
 def validate_and_clean(
     sales, products=None, orders=None, config: CleaningConfig | None = None
 ) -> CleanData:
@@ -106,12 +114,8 @@ def validate_and_clean(
     else:
         supplier = clean_orders(orders, config)
     data = CleanData(clean, clean_products(products, config), supplier, tuple(assumed))
-    master = data.products.data["product_id"]
-    by_case = {pid.casefold(): pid for pid in master}
     for result in (data.sales, data.orders):
-        ids = result.data["product_id"]
-        result.data["product_id"] = ids.str.casefold().map(by_case).fillna(ids)
-        _drop_unknown_products(result, set(master))
+        _match_products(result, set(data.products.data["product_id"]))
     if data.sales.data.empty:
         raise DataValidationError("No sale belongs to a product of the product file")
     return data
@@ -124,6 +128,60 @@ def store(session: Session, data: CleanData) -> dict[str, int]:
         "daily_sales": upsert_sales(session, data.sales.data),
         "purchase_orders": upsert_orders(session, data.orders.data),
     }
+
+
+@dataclass
+class IngestResult:
+    """What one load changed."""
+
+    new_rows: dict[str, int]  # one entry per file given
+    reports: list[DataQualityReport]
+
+    @property
+    def score(self) -> float:
+        """Quality of the worst file."""
+        return min(report.score for report in self.reports)
+
+
+def ingest(
+    session: Session, *, sales=None, products=None, orders=None,
+    config: CleaningConfig | None = None, min_quality: float = 0.0,
+) -> IngestResult:
+    """Clean and load any subset of the three files into a database that may hold data already.
+
+    Sales and orders must belong to products of the file or of the database. The caller owns the
+    transaction: if this raises, roll it back and nothing is stored.
+    """
+    if sales is None and products is None and orders is None:
+        raise DataValidationError("No file was given")
+    known = {product.product_id for product in list_products(session)}
+    loads = []
+    if products is not None:
+        master = clean_products(products, config, "products")
+        by_case = {pid.casefold(): pid for pid in known}  # sku1 is not a new product
+        ids = master.data["product_id"]
+        master.data["product_id"] = ids.str.casefold().map(by_case).fillna(ids)
+        known |= set(master.data["product_id"])
+        loads.append(("products", master, upsert_products))
+    if not known:
+        raise DataValidationError("The database has no products yet: load the product file")
+    for name, source, clean, upsert in (
+        ("sales", sales, clean_sales, upsert_sales), ("orders", orders, clean_orders, upsert_orders)
+    ):
+        if source is None:
+            continue
+        result = clean(source, config, name)
+        _match_products(result, known)
+        if result.data.empty:
+            raise DataValidationError(f"No row of the {name} file belongs to a known product")
+        loads.append((name, result, upsert))
+    outcome = IngestResult({}, [result.report for _, result, _ in loads])
+    if outcome.score < min_quality:
+        raise DataValidationError(
+            f"Data quality {outcome.score:.1f} is below the required {min_quality:.1f}"
+        )
+    outcome.new_rows = {name: upsert(session, result.data) for name, result, upsert in loads}
+    return outcome
 
 
 def recommend(

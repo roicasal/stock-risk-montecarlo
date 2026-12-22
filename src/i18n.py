@@ -477,6 +477,17 @@ TEXTS: dict[str, tuple[str, str, str]] = {
     ),
     # --- app: data quality and portfolio ---
     "app.source.stockouts": ("Store with stockouts", "Tenda con roturas", "Tienda con roturas"),
+    "app.source.database": ("Store database", "Base de datos", "Base de datos"),
+    "app.db.empty": (
+        "The database has no sales yet. Load them with the API (POST /ingest).",
+        "A base de datos aínda non ten vendas. Cárgaas coa API (POST /ingest).",
+        "La base de datos aún no tiene ventas. Cárgalas con la API (POST /ingest).",
+    ),
+    "app.db.error": (
+        "The database is not available. The other data sources still work.",
+        "A base de datos non está dispoñible. As outras fontes de datos seguen funcionando.",
+        "La base de datos no está disponible. Las otras fuentes de datos siguen funcionando.",
+    ),
     "app.view": ("View", "Vista", "Vista"),
     "app.view.product": ("Single product", "Un produto", "Un producto"),
     "app.view.portfolio": ("Portfolio plan", "Plan de compras", "Plan de compras"),

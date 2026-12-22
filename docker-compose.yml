@@ -1,0 +1,53 @@
+# docker compose up --build
+#   app  http://localhost:8501
+#   api  http://localhost:8000/docs
+# Ports are only open to this computer: the API has no authentication.
+
+x-database: &database
+  DATABASE_URL: postgresql://stock@db:5432/stock
+  PGPASSWORD: ${POSTGRES_PASSWORD:-stock-local-only}  # apart, so that any character is valid
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: stock
+      POSTGRES_DB: stock
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-stock-local-only}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: while the image creates the database, it only listens on a local socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "stock", "-d", "stock"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  api:
+    build: .
+    command: ["uvicorn", "src.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment: *database
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=8)"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  app:
+    build: .
+    environment: *database
+    ports:
+      - "127.0.0.1:${APP_PORT:-8501}:8501"
+    depends_on:
+      api:
+        condition: service_healthy  # its first health check creates the tables
+
+volumes:
+  db-data:

@@ -159,7 +159,11 @@ def get_engine(url: str | None = None) -> Engine:
     is_sqlite = parsed.get_backend_name() == "sqlite"
     if is_sqlite and parsed.database and parsed.database != ":memory:":
         Path(parsed.database).parent.mkdir(parents=True, exist_ok=True)
-    engine = create_engine(parsed, pool_pre_ping=not is_sqlite)
+    options = {} if is_sqlite else {
+        "pool_pre_ping": True,  # survives a restart of the server
+        "connect_args": {"connect_timeout": 5},  # seconds; the default waits for minutes
+    }
+    engine = create_engine(parsed, **options)
     if is_sqlite:
         @event.listens_for(engine, "connect")
         def enable_foreign_keys(connection, _record) -> None:
@@ -289,6 +293,7 @@ class ProductHistory:
     is_censored: pd.Series
     lead_times: np.ndarray  # days, received orders only
     on_order: int  # units in transit
+    pending: tuple[tuple[date, int], ...] = ()  # orders in transit: (order date, units)
 
     @property
     def data_until(self) -> pd.Timestamp:
@@ -338,6 +343,9 @@ def load_history(session: Session, product_id: str) -> ProductHistory:
             dtype=np.int64,
         ),
         on_order=sum(o.quantity or 0 for o in orders if o.received_date is None),
+        pending=tuple(
+            (o.order_date, o.quantity) for o in orders if o.received_date is None and o.quantity
+        ),
     )
 
 
